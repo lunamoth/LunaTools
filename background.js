@@ -171,6 +171,16 @@ function isPositiveFiniteNumber(value) {
   return typeof value === 'number' && Number.isFinite(value) && value > 0;
 }
 
+function isValidExchangeRateDate(date) {
+  if (typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return false;
+  const parsed = new Date(`${date}T00:00:00Z`);
+  // Reject impossible calendar dates and implausibly future provider/cache
+  // dates. Allow one UTC day of clock/date-boundary skew so an invalid future
+  // cache cannot prevent all subsequent valid refreshes indefinitely.
+  return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === date &&
+    date <= new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+}
+
 function normalizeFrankfurterV2RatesResponse(candidate) {
   if (!Array.isArray(candidate) || candidate.length === 0 || candidate.length > 500) {
     return null;
@@ -190,7 +200,7 @@ function normalizeFrankfurterV2RatesResponse(candidate) {
     if (
       base !== EXCHANGE_RATE_BASE_CURRENCY ||
       !CURRENCY_CODE_REGEX.test(quote) ||
-      !/^\d{4}-\d{2}-\d{2}$/.test(date) ||
+      !isValidExchangeRateDate(date) ||
       !isPositiveFiniteNumber(rate) ||
       Object.prototype.hasOwnProperty.call(rates, quote)
     ) {
@@ -323,7 +333,7 @@ function normalizeExchangeRateTable(candidate) {
   const date = typeof candidate.date === 'string' ? candidate.date.trim() : '';
   const timestamp = Number(candidate.timestamp);
 
-  if (base !== EXCHANGE_RATE_BASE_CURRENCY || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+  if (base !== EXCHANGE_RATE_BASE_CURRENCY || !isValidExchangeRateDate(date)) {
     return null;
   }
   if (
@@ -465,6 +475,14 @@ async function fetchAndStoreExchangeRateTable() {
 
       if (!table) {
         throw new Error('API response error: Invalid or incomplete exchange-rate table.');
+      }
+
+      // A valid response can still be older than the table already saved
+      // (e.g. provider lag or a temporary upstream rollback). Never replace
+      // a newer reference date with an older one, even on a forced refresh.
+      const previousTable = await getStoredExchangeRateTable();
+      if (previousTable && previousTable.date > table.date) {
+        return previousTable;
       }
 
       // The cache is optional. A full storage area must not discard a valid quote.

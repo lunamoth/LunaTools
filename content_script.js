@@ -1783,22 +1783,22 @@ async function lunaToolsWriteTextToClipboard(text) {
                 { names: ['메가비트'], per_second: { target_unit_code: 'MB/s' }, target_unit_code: 'MB', factor: 0.125, regex: /([\d\.,]+)\s*(메가비트)(?![a-zA-Z0-9ㄱ-ㅎㅏ-ㅣ가-힣])/gu, category: 'digital_storage', target_precision: 2 },
                 { names: ['기가비트'], per_second: { target_unit_code: 'MB/s' }, target_unit_code: 'MB', factor: 125, regex: /([\d\.,]+)\s*(기가비트)(?![a-zA-Z0-9ㄱ-ㅎㅏ-ㅣ가-힣])/gu, category: 'digital_storage', target_precision: 2 },
                 { names: ['테라비트'], per_second: { target_unit_code: 'GB/s' }, target_unit_code: 'GB', factor: 125, regex: /([\d\.,]+)\s*(테라비트)(?![a-zA-Z0-9ㄱ-ㅎㅏ-ㅣ가-힣])/gu, category: 'digital_storage', target_precision: 2 },
-                { names: ['KB', 'kilobyte', 'kilobytes', '킬로바이트'], per_second: { target_unit_code: 'Kbps', factor: 8 }, target_unit_code: 'KiB', factor: 1000/1024, regex: /([\d\.,]+)\s*(KB|[Kk]ilobytes?|킬로바이트)(?![a-zA-Z0-9ㄱ-ㅎㅏ-ㅣ가-힣])(?!\s*(?:\/\s*(?:s|sec(?:ond)?s?)\b|p(?:s)?\b|per\s+sec(?:ond)?s?\b))/gu, category: 'digital_storage', target_precision: 2 },
-                { names: ['MB', 'megabyte', 'megabytes', '메가바이트'], per_second: { target_unit_code: 'Mbps', factor: 8 }, target_unit_code: 'MiB', factor: 1000000/1048576, regex: /([\d\.,]+)\s*(MB|[Mm]egabytes?|메가바이트)(?![a-zA-Z0-9ㄱ-ㅎㅏ-ㅣ가-힣])(?!\s*(?:\/\s*(?:s|sec(?:ond)?s?)\b|p(?:s)?\b|per\s+sec(?:ond)?s?\b))/gu, category: 'digital_storage', target_precision: 2 },
-                { names: ['GB', 'gigabyte', 'gigabytes', '기가바이트'], per_second: { target_unit_code: 'Gbps', factor: 8 }, target_unit_code: 'GiB', factor: 1000000000/1073741824, regex: /([\d\.,]+)\s*(GB|[Gg]igabytes?|기가바이트)(?![a-zA-Z0-9ㄱ-ㅎㅏ-ㅣ가-힣])(?!\s*(?:\/\s*(?:s|sec(?:ond)?s?)\b|p(?:s)?\b|per\s+sec(?:ond)?s?\b))/gu, category: 'digital_storage', target_precision: 2 },
-                { names: ['TB', 'terabyte', 'terabytes', '테라바이트'], per_second: { target_unit_code: 'Tbps', factor: 8 }, target_unit_code: 'TiB', factor: 1000000000000/1099511627776, regex: /([\d\.,]+)\s*(TB|[Tt]erabytes?|테라바이트)(?![a-zA-Z0-9ㄱ-ㅎㅏ-ㅣ가-힣])(?!\s*(?:\/\s*(?:s|sec(?:ond)?s?)\b|p(?:s)?\b|per\s+sec(?:ond)?s?\b))/gu, category: 'digital_storage', target_precision: 2 },
-                { names: ['PB', 'petabyte', 'petabytes', '페타바이트'], per_second: { target_unit_code: 'Pbps', factor: 8 }, target_unit_code: 'PiB', factor: 1000000000000000/1125899906842624, regex: /([\d\.,]+)\s*(PB|[Pp]etabytes?|페타바이트)(?![a-zA-Z0-9ㄱ-ㅎㅏ-ㅣ가-힣])(?!\s*(?:\/\s*(?:s|sec(?:ond)?s?)\b|p(?:s)?\b|per\s+sec(?:ond)?s?\b))/gu, category: 'digital_storage', target_precision: 2 },
-                { names: ['KiB', 'kibibyte', 'kibibytes', '키비바이트'], per_second: { target_unit_code: 'Kbps', factor: 8 * (1024 / 1000) ** 1 }, target_unit_code: 'KB', factor: 1024/1000, regex: /([\d\.,]+)\s*(KiB|[Kk]ibibytes?|키비바이트)(?![a-zA-Z0-9ㄱ-ㅎㅏ-ㅣ가-힣])(?!\s*(?:\/\s*(?:s|sec(?:ond)?s?)\b|p(?:s)?\b|per\s+sec(?:ond)?s?\b))/gu, category: 'digital_storage', target_precision: 2 },
-                { names: ['MiB', 'mebibyte', 'mebibytes', '메비바이트'], per_second: { target_unit_code: 'Mbps', factor: 8 * (1024 / 1000) ** 2 }, target_unit_code: 'MB', factor: 1048576/1000000, regex: /([\d\.,]+)\s*(MiB|[Mm]ebibytes?|메비바이트)(?![a-zA-Z0-9ㄱ-ㅎㅏ-ㅣ가-힣])(?!\s*(?:\/\s*(?:s|sec(?:ond)?s?)\b|p(?:s)?\b|per\s+sec(?:ond)?s?\b))/gu, category: 'digital_storage', target_precision: 2 },
-                { names: ['GiB', 'gibibyte', 'gibibytes', '기비바이트'], per_second: { target_unit_code: 'Gbps', factor: 8 * (1024 / 1000) ** 3 }, target_unit_code: 'GB', factor: 1073741824/1000000000, regex: /([\d\.,]+)\s*(GiB|[Gg]ibibytes?|기비바이트)(?![a-zA-Z0-9ㄱ-ㅎㅏ-ㅣ가-힣])(?!\s*(?:\/\s*(?:s|sec(?:ond)?s?)\b|p(?:s)?\b|per\s+sec(?:ond)?s?\b))/gu, category: 'digital_storage', target_precision: 2 },
-                { names: ['TiB', 'tebibyte', 'tebibytes', '테비바이트'], per_second: { target_unit_code: 'Tbps', factor: 8 * (1024 / 1000) ** 4 }, target_unit_code: 'GB', factor: 1099511627776/1000000000, regex: /([\d\.,]+)\s*(TiB|[Tt]ebibytes?|테비바이트)(?![a-zA-Z0-9ㄱ-ㅎㅏ-ㅣ가-힣])(?!\s*(?:\/\s*(?:s|sec(?:ond)?s?)\b|p(?:s)?\b|per\s+sec(?:ond)?s?\b))/gu, category: 'digital_storage', target_precision: 2 },
-                { names: ['PiB', 'pebibyte', 'pebibytes', '페비바이트'], per_second: { target_unit_code: 'Pbps', factor: 8 * (1024 / 1000) ** 5 }, target_unit_code: 'TB', factor: 1125899906842624/1000000000000, regex: /([\d\.,]+)\s*(PiB|[Pp]ebibytes?|페비바이트)(?![a-zA-Z0-9ㄱ-ㅎㅏ-ㅣ가-힣])(?!\s*(?:\/\s*(?:s|sec(?:ond)?s?)\b|p(?:s)?\b|per\s+sec(?:ond)?s?\b))/gu, category: 'digital_storage', target_precision: 2 }
+                { names: ['KB', 'kilobyte', 'kilobytes', '킬로바이트'], per_second: { target_unit_code: 'Kbps', factor: 8 }, target_unit_code: 'KiB', factor: 1000/1024, regex: /([\d\.,]+)\s*(KB|[Kk]ilobytes?|킬로바이트)(?![a-zA-Z0-9ㄱ-ㅎㅏ-ㅣ가-힣])(?!\s*p(?:s)?\b)/gu, category: 'digital_storage', target_precision: 2 },
+                { names: ['MB', 'megabyte', 'megabytes', '메가바이트'], per_second: { target_unit_code: 'Mbps', factor: 8 }, target_unit_code: 'MiB', factor: 1000000/1048576, regex: /([\d\.,]+)\s*(MB|[Mm]egabytes?|메가바이트)(?![a-zA-Z0-9ㄱ-ㅎㅏ-ㅣ가-힣])(?!\s*p(?:s)?\b)/gu, category: 'digital_storage', target_precision: 2 },
+                { names: ['GB', 'gigabyte', 'gigabytes', '기가바이트'], per_second: { target_unit_code: 'Gbps', factor: 8 }, target_unit_code: 'GiB', factor: 1000000000/1073741824, regex: /([\d\.,]+)\s*(GB|[Gg]igabytes?|기가바이트)(?![a-zA-Z0-9ㄱ-ㅎㅏ-ㅣ가-힣])(?!\s*p(?:s)?\b)/gu, category: 'digital_storage', target_precision: 2 },
+                { names: ['TB', 'terabyte', 'terabytes', '테라바이트'], per_second: { target_unit_code: 'Tbps', factor: 8 }, target_unit_code: 'TiB', factor: 1000000000000/1099511627776, regex: /([\d\.,]+)\s*(TB|[Tt]erabytes?|테라바이트)(?![a-zA-Z0-9ㄱ-ㅎㅏ-ㅣ가-힣])(?!\s*p(?:s)?\b)/gu, category: 'digital_storage', target_precision: 2 },
+                { names: ['PB', 'petabyte', 'petabytes', '페타바이트'], per_second: { target_unit_code: 'Pbps', factor: 8 }, target_unit_code: 'PiB', factor: 1000000000000000/1125899906842624, regex: /([\d\.,]+)\s*(PB|[Pp]etabytes?|페타바이트)(?![a-zA-Z0-9ㄱ-ㅎㅏ-ㅣ가-힣])(?!\s*p(?:s)?\b)/gu, category: 'digital_storage', target_precision: 2 },
+                { names: ['KiB', 'kibibyte', 'kibibytes', '키비바이트'], per_second: { target_unit_code: 'Kbps', factor: 8 * (1024 / 1000) ** 1 }, target_unit_code: 'KB', factor: 1024/1000, regex: /([\d\.,]+)\s*(KiB|[Kk]ibibytes?|키비바이트)(?![a-zA-Z0-9ㄱ-ㅎㅏ-ㅣ가-힣])(?!\s*p(?:s)?\b)/gu, category: 'digital_storage', target_precision: 2 },
+                { names: ['MiB', 'mebibyte', 'mebibytes', '메비바이트'], per_second: { target_unit_code: 'Mbps', factor: 8 * (1024 / 1000) ** 2 }, target_unit_code: 'MB', factor: 1048576/1000000, regex: /([\d\.,]+)\s*(MiB|[Mm]ebibytes?|메비바이트)(?![a-zA-Z0-9ㄱ-ㅎㅏ-ㅣ가-힣])(?!\s*p(?:s)?\b)/gu, category: 'digital_storage', target_precision: 2 },
+                { names: ['GiB', 'gibibyte', 'gibibytes', '기비바이트'], per_second: { target_unit_code: 'Gbps', factor: 8 * (1024 / 1000) ** 3 }, target_unit_code: 'GB', factor: 1073741824/1000000000, regex: /([\d\.,]+)\s*(GiB|[Gg]ibibytes?|기비바이트)(?![a-zA-Z0-9ㄱ-ㅎㅏ-ㅣ가-힣])(?!\s*p(?:s)?\b)/gu, category: 'digital_storage', target_precision: 2 },
+                { names: ['TiB', 'tebibyte', 'tebibytes', '테비바이트'], per_second: { target_unit_code: 'Tbps', factor: 8 * (1024 / 1000) ** 4 }, target_unit_code: 'GB', factor: 1099511627776/1000000000, regex: /([\d\.,]+)\s*(TiB|[Tt]ebibytes?|테비바이트)(?![a-zA-Z0-9ㄱ-ㅎㅏ-ㅣ가-힣])(?!\s*p(?:s)?\b)/gu, category: 'digital_storage', target_precision: 2 },
+                { names: ['PiB', 'pebibyte', 'pebibytes', '페비바이트'], per_second: { target_unit_code: 'Pbps', factor: 8 * (1024 / 1000) ** 5 }, target_unit_code: 'TB', factor: 1125899906842624/1000000000000, regex: /([\d\.,]+)\s*(PiB|[Pp]ebibytes?|페비바이트)(?![a-zA-Z0-9ㄱ-ㅎㅏ-ㅣ가-힣])(?!\s*p(?:s)?\b)/gu, category: 'digital_storage', target_precision: 2 }
             ],
             data_rate: [
-                { names: ['Kbps', 'kbps', 'kb/s', 'Kbit/s', '킬로비트/초'], target_unit_code: 'KB/s', factor: 0.125, regex: /([\d\.,]+)\s*(Kbps|kbps|kb\/s|[Kk]bits?\/s|[Kk]ilobits?\s+per\s+second|킬로비트초당|킬로bps)(?![a-zA-Z0-9ㄱ-ㅎㅏ-ㅣ가-힣])/gu, category: 'data_rate', target_precision: 2 },
-                { names: ['Mbps', 'mbps', 'Mb/s', 'Mbit/s', '메가비트/초'], target_unit_code: 'MB/s', factor: 0.125, regex: /([\d\.,]+)\s*(Mbps|mbps|Mb\/s|[Mm]bits?\/s|[Mm]egabits?\s+per\s+second|메가비트초당|메가bps)(?![a-zA-Z0-9ㄱ-ㅎㅏ-ㅣ가-힣])/gu, category: 'data_rate', target_precision: 2 },
-                { names: ['Gbps', 'gbps', 'Gb/s', 'Gbit/s', '기가비트/초'], target_unit_code: 'MB/s', factor: 125, regex: /([\d\.,]+)\s*(Gbps|gbps|Gb\/s|[Gg]bits?\/s|[Gg]igabits?\s+per\s+second|기가비트초당|기가bps)(?![a-zA-Z0-9ㄱ-ㅎㅏ-ㅣ가-힣])/gu, category: 'data_rate', target_precision: 2 },
-                { names: ['Tbps', 'tbps', 'Tb/s', 'Tbit/s', '테라비트/초'], target_unit_code: 'GB/s', factor: 125, regex: /([\d\.,]+)\s*(Tbps|tbps|Tb\/s|[Tt]bits?\/s|[Tt]erabits?\s+per\s+second|테라비트초당|테라bps)(?![a-zA-Z0-9ㄱ-ㅎㅏ-ㅣ가-힣])/gu, category: 'data_rate', target_precision: 2 },
+                { names: ['Kbps', 'kbps', 'kb/s', 'Kbit/s', '킬로비트/초'], target_unit_code: 'KB/s', factor: 0.125, regex: /([\d\.,]+)\s*(Kbps|kbps|kb[^\S\r\n]*[/⁄∕][^\S\r\n]*(?:s|secs?|seconds?)|[Kk]bits?[^\S\r\n]*[/⁄∕][^\S\r\n]*(?:s|secs?|seconds?)|[Kk]ilobits?[^\S\r\n]+per[^\S\r\n]+(?:secs?|seconds?)|킬로비트초당|킬로bps)(?![a-zA-Z0-9ㄱ-ㅎㅏ-ㅣ가-힣])/gu, category: 'data_rate', target_precision: 2 },
+                { names: ['Mbps', 'mbps', 'Mb/s', 'Mbit/s', '메가비트/초'], target_unit_code: 'MB/s', factor: 0.125, regex: /([\d\.,]+)\s*(Mbps|mbps|Mb[^\S\r\n]*[/⁄∕][^\S\r\n]*(?:s|secs?|seconds?)|[Mm]bits?[^\S\r\n]*[/⁄∕][^\S\r\n]*(?:s|secs?|seconds?)|[Mm]egabits?[^\S\r\n]+per[^\S\r\n]+(?:secs?|seconds?)|메가비트초당|메가bps)(?![a-zA-Z0-9ㄱ-ㅎㅏ-ㅣ가-힣])/gu, category: 'data_rate', target_precision: 2 },
+                { names: ['Gbps', 'gbps', 'Gb/s', 'Gbit/s', '기가비트/초'], target_unit_code: 'MB/s', factor: 125, regex: /([\d\.,]+)\s*(Gbps|gbps|Gb[^\S\r\n]*[/⁄∕][^\S\r\n]*(?:s|secs?|seconds?)|[Gg]bits?[^\S\r\n]*[/⁄∕][^\S\r\n]*(?:s|secs?|seconds?)|[Gg]igabits?[^\S\r\n]+per[^\S\r\n]+(?:secs?|seconds?)|기가비트초당|기가bps)(?![a-zA-Z0-9ㄱ-ㅎㅏ-ㅣ가-힣])/gu, category: 'data_rate', target_precision: 2 },
+                { names: ['Tbps', 'tbps', 'Tb/s', 'Tbit/s', '테라비트/초'], target_unit_code: 'GB/s', factor: 125, regex: /([\d\.,]+)\s*(Tbps|tbps|Tb[^\S\r\n]*[/⁄∕][^\S\r\n]*(?:s|secs?|seconds?)|[Tt]bits?[^\S\r\n]*[/⁄∕][^\S\r\n]*(?:s|secs?|seconds?)|[Tt]erabits?[^\S\r\n]+per[^\S\r\n]+(?:secs?|seconds?)|테라비트초당|테라bps)(?![a-zA-Z0-9ㄱ-ㅎㅏ-ㅣ가-힣])/gu, category: 'data_rate', target_precision: 2 },
                 { names: ['KB/s', 'KBps', '킬로바이트/초'], target_unit_code: 'Kbps', factor: 8, regex: /([\d\.,]+)\s*(KB\/s|KBps|[Kk]ilobytes?\s+per\s+second|킬로바이트초당)(?![a-zA-Z0-9ㄱ-ㅎㅏ-ㅣ가-힣])/gu, category: 'data_rate', target_precision: 2 },
                 { names: ['MB/s', 'MBps', '메가바이트/초'], target_unit_code: 'Mbps', factor: 8, regex: /([\d\.,]+)\s*(MB\/s|MBps|[Mm]egabytes?\s+per\s+second|메가바이트초당)(?![a-zA-Z0-9ㄱ-ㅎㅏ-ㅣ가-힣])/gu, category: 'data_rate', target_precision: 2 },
                 { names: ['GB/s', 'GBps', '기가바이트/초'], target_unit_code: 'Gbps', factor: 8, regex: /([\d\.,]+)\s*(GB\/s|GBps|[Gg]igabytes?\s+per\s+second|기가바이트초당)(?![a-zA-Z0-9ㄱ-ㅎㅏ-ㅣ가-힣])/gu, category: 'data_rate', target_precision: 2 },
@@ -1854,6 +1854,10 @@ async function lunaToolsWriteTextToClipboard(text) {
     const DIGITAL_PERIOD_SOURCE = String.raw`(?:(?<amount>${NUMERIC_TOKEN_PATTERN_SOURCE})[^\S\r\n]*)?(?<unit>밀리초|초|분|시간)`;
     const DIGITAL_PERIOD_PREFIX = new RegExp(String.raw`${DIGITAL_PERIOD_SOURCE}[^\S\r\n]*당\s*$`, 'u');
     const DIGITAL_PERIOD_SUFFIX = new RegExp(String.raw`^[^\S\r\n]*[/⁄∕][^\S\r\n]*${DIGITAL_PERIOD_SOURCE}(?![\p{L}\p{M}\p{N}_])`, 'u');
+    const DIGITAL_ENGLISH_PERIOD_SUFFIX = /^[^\S\r\n]*(?:[/⁄∕][^\S\r\n]*(?:s|secs?|seconds?)|per[^\S\r\n]+(?:secs?|seconds?))(?![\p{L}\p{M}\p{N}_])/iu;
+    const NUMERIC_UNIT_DENOMINATOR = new RegExp(
+        String.raw`^[^\S\r\n]*(?:[/⁄∕]|per\b)[^\S\r\n]*(${NUMERIC_TOKEN_PATTERN_SOURCE})`, 'iu'
+    );
     const DIGITAL_TRAILING_PER_SECOND = /^[^\S\r\n]+(?<unit>초)당(?![\p{L}\p{M}\p{N}_])(?!\s*[+\-−.\d])/u;
     const UNCONSUMED_UNIT_SUFFIX = /^\s*(?:[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻]|\^\s*[+\-−]?\s*\d|(?:[\/⁄∕·⋅*×]|per\b)\s*(?:[\p{L}µμ°Ω%]|\())/iu;
     // Uncertainty and ratio expressions are not standalone scalar values.
@@ -1982,7 +1986,7 @@ async function lunaToolsWriteTextToClipboard(text) {
         '(?:(오전|오후)\\s*)?' +
         '(\\d{1,2})(?::(\\d{2}))?(?::(\\d{2}))?' +
         '\\s*(a\\.?m\\.?|p\\.?m\\.?)?' +
-        '\\s+((?:UTC|GMT)[+-]\\d{1,2}(?::?\\d{2})?|' + ZONE_ABBREVIATIONS +
+        '\\s+((?:UTC|GMT)[+\\-\\u2212\\uFE63\\uFF0D]\\d{1,2}(?::?\\d{2})?|' + ZONE_ABBREVIATIONS +
         '|\\b(?:Pacific|Mountain|Central|Eastern|Atlantic|Alaska|Hawaii|Greenwich Mean|Coordinated Universal)(?: Standard| Daylight| European)? Time\\b)' +
         '(?:\\s+Time)?' +
         // Do not truncate unsupported fractional offsets such as UTC+9.5
@@ -2150,11 +2154,13 @@ async function lunaToolsWriteTextToClipboard(text) {
             if (str === "") return null;
 
             const plainNumberPattern = /^[+-]?(?:(?:\d+(?:\.\d*)?)|(?:\.\d+))(?:e[+-]?\d+)?$/iu;
-            const groupedNumberPattern = /^[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?$/u;
+            const groupedNumberPattern = /^[+-]?\d{1,3}(?:,\d{3})+(?:\.\d*)?(?:e[+-]?\d+)?$/iu;
             const numericPattern = str.includes(',') ? groupedNumberPattern : plainNumberPattern;
             if (!numericPattern.test(str)) return null;
 
             const val = Number(str.replace(/,/g, ''));
+            // A nonzero mantissa rounded to zero by Number is not a real zero.
+            if (val === 0 && /[1-9]/u.test(str.split(/e/i, 1)[0])) return null;
             return Number.isFinite(val) ? val : null;
         },
         hasInvalidCommaGrouping: function(inputStr) {
@@ -2585,7 +2591,7 @@ async function lunaToolsWriteTextToClipboard(text) {
 
                 let resolvedTzOffsetString = null;
                 let resolvedIanaTimeZone = null;
-                const upperTzStr = tzStr.toUpperCase().replace(/\s+/gu, ' ').trim();
+                const upperTzStr = tzStr.toUpperCase().replace(/[\u2212\uFE63\uFF0D]/gu, '-').replace(/\s+/gu, ' ').trim();
 
                 if (Config.TIMEZONE_FIXED_OFFSETS[upperTzStr]) {
                     resolvedTzOffsetString = Config.TIMEZONE_FIXED_OFFSETS[upperTzStr];
@@ -3437,15 +3443,18 @@ async function lunaToolsWriteTextToClipboard(text) {
             const prefix = before.trimEnd().endsWith('당') ? DIGITAL_PERIOD_PREFIX.exec(before) : null;
             const slashPeriod = DIGITAL_PERIOD_SUFFIX.exec(after);
             const suffix = slashPeriod || DIGITAL_TRAILING_PER_SECOND.exec(after);
-            const consumedTail = suffix?.[0].length || 0;
+            const englishSuffix = DIGITAL_ENGLISH_PERIOD_SUFFIX.exec(after);
+            const consumedTail = suffix?.[0].length || englishSuffix?.[0].length || 0;
             const remainder = after.slice(consumedTail);
-            if (UNCONSUMED_UNIT_SUFFIX.test(remainder) || /^\s*[/⁄∕]/u.test(remainder)) return null;
+            if (UNCONSUMED_UNIT_SUFFIX.test(remainder) || NUMERIC_UNIT_DENOMINATOR.test(remainder) ||
+                /^\s*[/⁄∕]/u.test(remainder) || /^[^\S\r\n]+초당(?![\p{L}\p{M}\p{N}_])/u.test(remainder)) return null;
 
             let originalUnit = match[2].trim();
             let unitInfo = unit;
             const period = prefix || suffix;
-            if (period) {
-                const seconds = TextExtractor._getDigitalPeriodSeconds(period);
+            if (period || englishSuffix) {
+                const seconds = period ? TextExtractor._getDigitalPeriodSeconds(period) : 1;
+                if (englishSuffix && (suffix || (prefix && seconds !== 1) || unit.category !== 'digital_storage')) return null;
                 if (seconds === null || seconds <= 0) return null;
                 if (prefix && suffix && (seconds !== 1 || TextExtractor._getDigitalPeriodSeconds(suffix) !== 1)) return null;
 
@@ -3465,9 +3474,11 @@ async function lunaToolsWriteTextToClipboard(text) {
 
                 if (unit.category === 'digital_storage') {
                     const factor = (unit.per_second.factor ?? unit.factor) / seconds;
-                    if (!Number.isFinite(factor) || !Number.isFinite(value * factor)) return null;
+                    // Converter checks the computed result and reports overflow explicitly.
                     unitInfo = { ...unit, ...unit.per_second, category: 'data_rate', factor };
-                    originalUnit += `/${period.groups.amount || ''}${period.groups.unit}`;
+                    originalUnit += englishSuffix
+                        ? englishSuffix[0]
+                        : `/${period.groups.amount || ''}${period.groups.unit}`;
                 } else if (!prefix || seconds !== 1) {
                     // Mbps 등 이미 초당인 값에 다른 시간 분모까지 있는 표기는 모호합니다.
                     return null;
@@ -3479,6 +3490,7 @@ async function lunaToolsWriteTextToClipboard(text) {
         extractPhysicalUnitDetails: function(inputText, ignoredRanges = []) {
             if (Utils.isInvalidString(inputText)) return [];
             const foundMatches = [];
+            const unsupportedDenominatorStarts = new Set();
             const trimmedText = inputText.trim();
             const shouldIgnoreCurrencyOverlap = (match) => ignoredRanges.some(range =>
                 match.index >= range.start && match.index + match[0].length <= range.end
@@ -3509,6 +3521,17 @@ async function lunaToolsWriteTextToClipboard(text) {
                             continue;
                         }
                         const digital = unit.category === 'digital_storage' || unit.category === 'data_rate';
+                        const numericDenominator = NUMERIC_UNIT_DENOMINATOR.exec(followingText);
+                        // A numeric denominator (100 kg / 2 m²) is still a
+                        // compound unit. Do not return either standalone operand.
+                        // Digital rates with a supported Korean period are parsed
+                        // as one complete expression by _extractDigitalUnit().
+                        if (numericDenominator && !digital) {
+                            unsupportedDenominatorStarts.add(
+                                match.index + match[0].length + numericDenominator[0].length - numericDenominator[1].length
+                            );
+                            continue;
+                        }
                         if (!digital && UNCONSUMED_UNIT_SUFFIX.test(followingText)) {
                             continue;
                         }
@@ -3537,7 +3560,15 @@ async function lunaToolsWriteTextToClipboard(text) {
                         const details = digital
                             ? TextExtractor._extractDigitalUnit(trimmedText, match, value, unit)
                             : { value, unitInfo: unit, originalText: originalMatchedSegment, originalUnit: unitStr.trim() };
-                        if (details) foundMatches.push(details);
+                        if (details) foundMatches.push({
+                            ...details,
+                            numericStart: numericCandidate.startOffset
+                        });
+                        else if (digital && numericDenominator) {
+                            unsupportedDenominatorStarts.add(
+                                match.index + match[0].length + numericDenominator[0].length - numericDenominator[1].length
+                            );
+                        }
                     }
                 }
             }
@@ -3571,9 +3602,14 @@ async function lunaToolsWriteTextToClipboard(text) {
             const uniqueResults = [];
             const seen = new Set();
             foundMatches.forEach(res => {
-                const key = `${res.value}-${res.unitInfo.category}-${res.unitInfo.target_unit_code}-${res.originalUnit}-${res.originalText}`;
+                if (unsupportedDenominatorStarts.has(res.numericStart)) return;
+                // Storage-derived and explicitly matched data rates can describe
+                // the exact same selection. Deduplicate the resulting conversion
+                // regardless of the normalized spelling of the source unit.
+                const key = `${res.value}-${res.unitInfo.category}-${res.unitInfo.target_unit_code}-${res.originalText}`;
                 if (!seen.has(key)) {
-                    uniqueResults.push(res);
+                    const { numericStart, ...result } = res;
+                    uniqueResults.push(result);
                     seen.add(key);
                 }
             });
@@ -3606,7 +3642,7 @@ async function lunaToolsWriteTextToClipboard(text) {
             return { roundedValue, decimalPlaces, minFractionDigits };
         },
         formatNumberToKoreanUnits: function(number, forceWonSuffix = false) {
-            if (number === null || isNaN(number)) return "";
+            if (!Number.isFinite(number)) return "";
             if (number === 0) return forceWonSuffix ? "0" + UI_STRINGS.KOREAN_WON_UNIT : "0";
 
             const preparedNum = Formatter.prepareNumberForKoreanFormatting(number);
@@ -3699,8 +3735,8 @@ async function lunaToolsWriteTextToClipboard(text) {
                 unitInfo.additional_outputs.forEach(addOut => {
                     if (typeof addOut.from_base_unit_factor === 'number') {
                         const addVal = baseValue * addOut.from_base_unit_factor;
-                        if (typeof addVal === 'number' && !isNaN(addVal)) {
-                            const addPrecision = addOut.precision || defaultPrecision;
+                        if (Number.isFinite(addVal)) {
+                            const addPrecision = addOut.precision ?? defaultPrecision;
                             const formattedAddVal = Formatter.formatConvertedUnitNumber(addVal, addPrecision);
                             additionalResultsHtmlParts.push(`${formattedAddVal} ${Utils.escapeHTML(addOut.unit)}`);
                             additionalResultsPlainParts.push(`${formattedAddVal} ${addOut.unit}`);
@@ -4051,10 +4087,12 @@ async function lunaToolsWriteTextToClipboard(text) {
 
     const Converter = {
         convertPhysicalUnit: function(value, unitInfo) {
-            if (value === null || !unitInfo) return null;
-            if (unitInfo.convert_func) return unitInfo.convert_func(value);
-            if (typeof unitInfo.factor === 'number') return value * unitInfo.factor;
-            return null;
+            if (!Number.isFinite(value) || !unitInfo) return null;
+            const usesFactor = !unitInfo.convert_func && typeof unitInfo.factor === 'number';
+            const result = unitInfo.convert_func ? unitInfo.convert_func(value)
+                : usesFactor ? value * unitInfo.factor : null;
+            if (usesFactor && value !== 0 && result === 0) return null;
+            return Number.isFinite(result) ? result : null;
         },
         processUnitConversion: function(selectedText, currencyUnitRangesToIgnore = []) {
             const unitDetailItems = TextExtractor.extractPhysicalUnitDetails(selectedText, currencyUnitRangesToIgnore);
@@ -4082,6 +4120,12 @@ async function lunaToolsWriteTextToClipboard(text) {
                             titleHtml: `<span class="category-icon">${categoryIcon}</span> <b>${processedOriginalTextForTitle}</b> <span class="title-suffix">${titleSuffix}</span>`,
                             contentHtml: unitResult.html, copyText: unitResult.plainText, isError: false
                         });
+                    } else {
+                        const message = UI_STRINGS.ERROR_UNIT_CONVERSION + ' (계산 가능한 수치 범위 벗어남)';
+                        conversionDataObjects.push({
+                            titleHtml: `<b>${Utils.escapeHTML(unitDetails.originalText)}</b>`,
+                            contentHtml: message, copyText: message, isError: true
+                        });
                     }
                 }
             }
@@ -4104,6 +4148,9 @@ async function lunaToolsWriteTextToClipboard(text) {
                     refreshing: isRateRefreshing = false
                 } = await ApiService.fetchExchangeRate(currencyDetails.currencyCode, Config.DEFAULT_TARGET_CURRENCY);
                 const convertedValue = currencyDetails.amount * rate;
+                if (!Number.isFinite(convertedValue) || (currencyDetails.amount !== 0 && convertedValue === 0)) {
+                    throw new Error('계산 가능한 환산액의 범위를 벗어났습니다.');
+                }
                 const formattedKrwText = Formatter.formatNumberToKoreanUnits(convertedValue, true);
                 const formattedRateText = Formatter.formatNumberToKoreanUnits(rate, true);
                 const formattedOriginalAmount = Formatter.formatOriginalNumber(currencyDetails.amount);

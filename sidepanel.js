@@ -2328,6 +2328,11 @@ document.addEventListener('DOMContentLoaded', function() {
         };
 
         const handleSaveAsNewList = async () => {
+            // Bind the name dialog to the editor contents it was opened for.
+            // An earlier import/restore can change the editor while it waits.
+            const editorSnapshot = captureListEditorState();
+            const initialRunId = state.currentRunId;
+            const expectedSavedUrls = state.originalLoadedListUrls;
             const now = new Date(); const year = now.getFullYear(); const month = String(now.getMonth() + 1).padStart(2, '0'); const day = String(now.getDate()).padStart(2, '0'); let hours = now.getHours(); const minutes = String(now.getMinutes()).padStart(2, '0'); const ampm = hours >= 12 ? '오후' : '오전'; hours = hours % 12; hours = hours ? hours : 12;
             const defaultListName = `${year}-${month}-${day} ${ampm} ${String(hours).padStart(2, '0')}:${minutes}`;
 
@@ -2352,10 +2357,13 @@ document.addEventListener('DOMContentLoaded', function() {
                 return false;
             }
 
-            const editorSnapshot = captureListEditorState();
+            if (state.currentView !== 'input' || state.currentRunId !== initialRunId ||
+                !isListEditorUnchanged(editorSnapshot)) {
+                Toast.show('이름을 입력하는 동안 목록이나 실행 상태가 변경되어 저장을 중단했습니다. 다시 시도해주세요.', 'info', 5000);
+                return false;
+            }
             const urlsToSave = editorSnapshot.urls.trim();
             const loadedListName = editorSnapshot.loadedListName;
-            const expectedSavedUrls = state.originalLoadedListUrls;
             const mutationResult = await mergeIncomingLists(
                 { [listName]: { urls: urlsToSave, createdAt: new Date().toISOString() } },
                 async () => {
@@ -2923,10 +2931,11 @@ document.addEventListener('DOMContentLoaded', function() {
                         if (state.originalLoadedListUrls !== persistedUrls) {
                             Toast.show('가져온 목록과 편집 중인 내용이 다릅니다. 편집 내용을 별도로 보관한 뒤 저장된 목록을 다시 확인해주세요.', 'info', 7000);
                         }
-                    } else if (UI.urlInput) {
-                        UI.urlInput.value = persistedUrls;
-                        state.originalLoadedListUrls = persistedUrls;
                     }
+                    // Never assign an earlier import result directly to the
+                    // editor. loadSavedLists() reads the latest committed data,
+                    // changes the editor generation, and does not replace an
+                    // editor hidden by a running/completed URL operation.
                 }
                 await loadSavedLists();
             } else if (mutationResult.changed) {
@@ -5677,6 +5686,7 @@ document.addEventListener('DOMContentLoaded', function() {
                   if (Number.isInteger(activeTab?.id)) protectedTabIds.add(activeTab.id);
                   const verifiedCandidates = [];
                   let changedCount = 0;
+                  let failedCount = 0;
                   let protectedSplitViewCount = 0;
                   let protectedSharedGroupCount = 0;
 
@@ -5703,8 +5713,14 @@ document.addEventListener('DOMContentLoaded', function() {
                       } else {
                         changedCount++;
                       }
-                    } catch (_) {
-                      // Already closed by the user; no action is needed.
+                    } catch (readError) {
+                      // A transient API/permission error is not proof that the
+                      // saved tab has already been closed. Keep it open and
+                      // report a partial result just as during final removal.
+                      if (!/no tab with id|invalid tab id|tab id not found/i.test(String(readError?.message || readError))) {
+                        failedCount++;
+                        console.warn('LunaTools: 저장한 탭 확인 실패', candidate.id, readError);
+                      }
                     }
                   }
 
@@ -5729,7 +5745,6 @@ document.addEventListener('DOMContentLoaded', function() {
                     });
 
                   let closedCount = 0;
-                  let failedCount = 0;
                   const closedSnapshotIndicesByWindow = new Map();
                   for (const candidate of candidatesToClose) {
                     try {
