@@ -3044,6 +3044,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 return;
             }
             const importRunId = state.currentRunId;
+            const importEditorSnapshot = captureListEditorState();
             const reader = new FileReader();
 
             reader.onload = async (e) => {
@@ -3060,6 +3061,13 @@ document.addEventListener('DOMContentLoaded', function() {
                 if (fileType === 'application/json' || fileName.endsWith('.json')) {
                     await processJsonImport(fileContent);
                 } else if (fileType === 'text/plain' || fileName.endsWith('.txt')) {
+                    // A TXT import belongs to the editor that initiated the
+                    // file read, not whichever list happens to be open when
+                    // FileReader finishes. JSON list imports are global.
+                    if (!isListEditorUnchanged(importEditorSnapshot)) {
+                        showFileImportCancelledNotice();
+                        return;
+                    }
                     await processTextImport(fileContent);
                 } else {
                     Toast.show('지원하지 않는 파일 형식입니다. (.json 또는 .txt 파일만 가능)', 'error');

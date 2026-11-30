@@ -211,7 +211,8 @@ async function lunaToolsWriteTextToClipboard(text) {
       /^[a-z0-9.-]+(?::\d+)?(?:[/?#].*)?$/i.test(normalizedEntry) &&
       (
         allowSingleLabel ||
-        normalizedEntry.includes('.') ||
+        // Dots in paths, queries and fragments are not hostname labels.
+        normalizedEntry.split(/[/?#]/u, 1)[0].includes('.') ||
         /^localhost(?::|[/?#]|$)/i.test(normalizedEntry) ||
         /^\d{1,3}(?:\.\d{1,3}){3}(?::|[/?#]|$)/.test(normalizedEntry)
       )
@@ -3469,8 +3470,7 @@ async function lunaToolsWriteTextToClipboard(text) {
                         amountText: amount, startOffset: prefix.index, endOffset: prefix.index + amount.length
                     })) return null;
                 }
-                if (slashPeriod && (/^[^\S\r\n]*\d+(?:\.\d+)?[^\S\r\n]*(?:밀리초|초|분|시간)/u.test(remainder) ||
-                    /^[^\S\r\n]*[~～–—−±∓-][^\S\r\n]*[+.\d]/u.test(remainder))) return null;
+                if (slashPeriod && /^[^\S\r\n]*\d+(?:\.\d+)?[^\S\r\n]*(?:밀리초|초|분|시간)/u.test(remainder)) return null;
 
                 if (unit.category === 'digital_storage') {
                     const factor = (unit.per_second.factor ?? unit.factor) / seconds;
@@ -3484,14 +3484,26 @@ async function lunaToolsWriteTextToClipboard(text) {
                     return null;
                 }
             }
-            const originalText = text.slice(prefix ? prefix.index : match.index, end + consumedTail).trim();
-            return { value, unitInfo, originalUnit, originalText };
+            const expressionEnd = end + consumedTail;
+            const originalText = text.slice(prefix ? prefix.index : match.index, expressionEnd).trim();
+            return { value, unitInfo, originalUnit, originalText, expressionEnd };
         },
         extractPhysicalUnitDetails: function(inputText, ignoredRanges = []) {
             if (Utils.isInvalidString(inputText)) return [];
             const foundMatches = [];
             const unsupportedDenominatorStarts = new Set();
             const trimmedText = inputText.trim();
+            const compoundExpressions = new Set();
+            const compoundRightRanges = [];
+            const recordCompoundEnd = (expressionEnd) => {
+                // Newlines separate independently selected quantities.
+                const tail = trimmedText.slice(expressionEnd).split(/[\r\n\u2028\u2029]/u, 1)[0];
+                const right = COMPOUND_NUMERIC_RIGHT_CONTEXT_REGEX.exec(tail) ||
+                    RATIO_NUMERIC_RIGHT_CONTEXT_REGEX.exec(tail);
+                if (!right) return;
+                compoundExpressions.add(expressionEnd);
+                compoundRightRanges.push([expressionEnd, expressionEnd + right[0].length]);
+            };
             const shouldIgnoreCurrencyOverlap = (match) => ignoredRanges.some(range =>
                 match.index >= range.start && match.index + match[0].length <= range.end
             );
@@ -3512,6 +3524,12 @@ async function lunaToolsWriteTextToClipboard(text) {
                         // such as m² and m/s, but reject an unconsumed exponent or
                         // compound-unit operator instead of changing the dimension.
                         const followingText = trimmedText.slice(match.index + match[0].length);
+                        const digital = unit.category === 'digital_storage' || unit.category === 'data_rate';
+                        // Record an operator after a complete physical unit even
+                        // if the amount on its left was already rejected.
+                        if (!digital && !shouldIgnoreCurrencyOverlap(match)) {
+                            recordCompoundEnd(match.index + match[0].length);
+                        }
                         // A rejected amount such as "USD 1M ± 2M" must not
                         // reappear as a partial metre conversion of its 1M.
                         if (unit.category === 'length' && /^m$/iu.test(match[2]) &&
@@ -3520,7 +3538,6 @@ async function lunaToolsWriteTextToClipboard(text) {
                                 RATIO_NUMERIC_RIGHT_CONTEXT_REGEX.test(followingText))) {
                             continue;
                         }
-                        const digital = unit.category === 'digital_storage' || unit.category === 'data_rate';
                         const numericDenominator = NUMERIC_UNIT_DENOMINATOR.exec(followingText);
                         // A numeric denominator (100 kg / 2 m²) is still a
                         // compound unit. Do not return either standalone operand.
@@ -3549,21 +3566,23 @@ async function lunaToolsWriteTextToClipboard(text) {
                         };
                         // 시각의 분·초를 별도 수량으로 추출하지 않습니다.
                         // "9:30 PT"의 30 PT는 30파인트가 아닙니다.
-                        if (/\d:\s*$/u.test(trimmedText.slice(0, numericCandidate.startOffset)) ||
-                            TextExtractor._isCompoundNumericCandidate(trimmedText, numericCandidate)) {
-                            continue;
-                        }
+                        const rejectedNumericCandidate = /\d:\s*$/u.test(trimmedText.slice(0, numericCandidate.startOffset)) ||
+                            TextExtractor._isCompoundNumericCandidate(trimmedText, numericCandidate);
 
                         const unitStr = match[2];
                         const value = Utils.parseFloatLenient(valueStr);
                         if (value === null || typeof unitStr !== 'string') continue;
                         const details = digital
                             ? TextExtractor._extractDigitalUnit(trimmedText, match, value, unit)
-                            : { value, unitInfo: unit, originalText: originalMatchedSegment, originalUnit: unitStr.trim() };
-                        if (details) foundMatches.push({
-                            ...details,
-                            numericStart: numericCandidate.startOffset
-                        });
+                            : { value, unitInfo: unit, originalText: originalMatchedSegment, originalUnit: unitStr.trim(),
+                                expressionEnd: match.index + match[0].length };
+                        if (details) {
+                            if (digital) recordCompoundEnd(details.expressionEnd);
+                            if (!rejectedNumericCandidate) foundMatches.push({
+                                ...details,
+                                numericStart: numericCandidate.startOffset
+                            });
+                        }
                         else if (digital && numericDenominator) {
                             unsupportedDenominatorStarts.add(
                                 match.index + match[0].length + numericDenominator[0].length - numericDenominator[1].length
@@ -3592,23 +3611,33 @@ async function lunaToolsWriteTextToClipboard(text) {
                         if (!alreadyHasFluidOz) {
                             const fluidOunceUnitInfo = Config.UNIT_CONVERSION_CONFIG.volume.find(u => u.names.includes('fl oz'));
                             if (fluidOunceUnitInfo && !foundMatches.some(fm => fm.unitInfo === fluidOunceUnitInfo && fm.value === valueFromPlainOz && fm.originalText.toLowerCase() === plainOzInputMatch[0].toLowerCase().trim())) {
-                                foundMatches.push({ value: valueFromPlainOz, unitInfo: fluidOunceUnitInfo, originalText: plainOzInputMatch[0].trim(), originalUnit: plainOzInputMatch[2].trim() });
+                                foundMatches.push({
+                                    ...matchedMassOz, unitInfo: fluidOunceUnitInfo,
+                                    originalText: plainOzInputMatch[0].trim(), originalUnit: plainOzInputMatch[2].trim()
+                                });
                             }
                         }
                     }
                 }
             }
 
+            // A repeated unit between operands hides the operator from the
+            // numeric-only context checks: e.g. 10 kg ± 2 kg or 10 kg -2 kg.
+            // Reject both operands instead of giving misleading scalar results.
+            // Inspect the end of the complete expression (including a digital
+            // time denominator) so legitimate MB/2초 conversions still work.
             const uniqueResults = [];
             const seen = new Set();
             foundMatches.forEach(res => {
-                if (unsupportedDenominatorStarts.has(res.numericStart)) return;
+                if (unsupportedDenominatorStarts.has(res.numericStart) ||
+                    compoundExpressions.has(res.expressionEnd) ||
+                    compoundRightRanges.some(([start, end]) => res.numericStart >= start && res.numericStart < end)) return;
                 // Storage-derived and explicitly matched data rates can describe
                 // the exact same selection. Deduplicate the resulting conversion
                 // regardless of the normalized spelling of the source unit.
                 const key = `${res.value}-${res.unitInfo.category}-${res.unitInfo.target_unit_code}-${res.originalText}`;
                 if (!seen.has(key)) {
-                    const { numericStart, ...result } = res;
+                    const { numericStart, expressionEnd, ...result } = res;
                     uniqueResults.push(result);
                     seen.add(key);
                 }

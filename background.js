@@ -1632,6 +1632,7 @@ class TabManager {
 const tabManager = new TabManager();
 let tabCacheInitialized = false;
 let tabCacheInitializationPromise = null;
+const pendingTabUpdateTokens = new Map();
 
 async function ensureTabCacheInitialized() {
   if (tabCacheInitialized) return true;
@@ -1857,35 +1858,45 @@ chrome.tabs.onCreated.addListener(async (tab) => {
   }
 });
 
-chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
+chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
   if (!changeInfo.url && changeInfo.status !== 'complete') return;
-  await ensureTabCacheInitialized();
+  // A complete event can supersede the URL event while cache initialization
+  // is pending; carry the navigation signal forward if it is still current.
+  const token = {
+    eventUrl: changeInfo.url || pendingTabUpdateTokens.get(tabId)?.eventUrl
+  };
+  pendingTabUpdateTokens.set(tabId, token);
+  try {
+    await ensureTabCacheInitialized();
+    if (pendingTabUpdateTokens.get(tabId) !== token) return;
 
-  let tabToProcess = tab; 
-  if (!tabManager._isValidTabForProcessing(tabToProcess) || 
-      (!tabToProcess.url && (changeInfo.url || changeInfo.status === 'complete'))) {
-    try {
-        tabToProcess = await chrome.tabs.get(tabId);
-    } catch (error) {
-        if (tabManager._isTabNotFoundError(error)) {
-            const cachedInfo = tabManager.urlCache.get(tabId);
-            if(cachedInfo) tabManager._removeUrlFromCache(tabId, cachedInfo.url);
-        } 
-        return;
-    }
-  }
-  
-  if (!tabManager._isValidTabForProcessing(tabToProcess)) return;
-
-  if (changeInfo.url || changeInfo.status === 'complete') {
-    await tabManager.handleTabUpdate(tabToProcess, {
-      currentBecameDuplicate: typeof changeInfo.url === 'string' && changeInfo.url.length > 0
+    // The event snapshot predates the asynchronous cache initialization.
+    // Re-read the live tab instead of restoring its old URL/window or even
+    // resurrecting a cache entry for a closed tab.
+    const liveTab = await chrome.tabs.get(tabId);
+    if (pendingTabUpdateTokens.get(tabId) !== token ||
+        !tabManager._isValidTabForProcessing(liveTab)) return;
+    const eventUrl = tabManager._tryParseUrl(token.eventUrl);
+    const liveUrl = tabManager._tryParseUrl(tabManager._getTabUrlString(liveTab));
+    await tabManager.handleTabUpdate(liveTab, {
+      currentBecameDuplicate: Boolean(eventUrl && liveUrl && eventUrl.href === liveUrl.href)
     });
+  } catch (error) {
+    if (pendingTabUpdateTokens.get(tabId) !== token) return;
+    if (tabManager._isTabNotFoundError(error)) {
+      tabManager._removeUrlFromCache(tabId);
+      tabManager._forgetTabCreationOrder(tabId);
+    } else {
+      console.warn('LunaTools: 갱신된 탭 확인 실패', error);
+    }
+  } finally {
+    if (pendingTabUpdateTokens.get(tabId) === token) pendingTabUpdateTokens.delete(tabId);
   }
 });
 
 if (chrome.tabs.onReplaced) {
   chrome.tabs.onReplaced.addListener(async (addedTabId, removedTabId) => {
+    pendingTabUpdateTokens.delete(removedTabId);
     tabManager._transferTabCreationOrder(removedTabId, addedTabId);
     await ensureTabCacheInitialized();
 
@@ -1906,6 +1917,7 @@ if (chrome.tabs.onReplaced) {
 }
 
 chrome.tabs.onRemoved.addListener((tabId, removeInfo) => {
+  pendingTabUpdateTokens.delete(tabId);
   void updateTabCountBadge();
   tabManager.handleTabRemoved(tabId, removeInfo);
 });
@@ -1930,6 +1942,7 @@ chrome.tabs.onAttached.addListener(async (tabId, attachInfo) => {
 });
 
 chrome.tabs.onDetached.addListener((tabId, detachInfo) => {
+  pendingTabUpdateTokens.delete(tabId);
   const cachedInfo = tabManager.urlCache.get(tabId);
 
   if (!cachedInfo) return;
