@@ -774,6 +774,7 @@ class TabManager {
     this.reverseUrlLookup = new Map();
     this.duplicateOperationQueues = new Map();
     this.tabCreationOrder = new Map();
+    this.pendingDuplicateNavigation = new Map();
     this.nextTabCreationOrder = 1;
 
     this.handleTabRemoved = this.handleTabRemoved.bind(this);
@@ -788,6 +789,7 @@ class TabManager {
   _forgetTabCreationOrder(tabId) {
     if (typeof tabId === 'number') {
       this.tabCreationOrder.delete(tabId);
+      this.pendingDuplicateNavigation.delete(tabId);
     }
   }
 
@@ -796,6 +798,9 @@ class TabManager {
 
     const creationOrder = this.tabCreationOrder.get(removedTabId);
     this.tabCreationOrder.delete(removedTabId);
+    const pendingNavigation = this.pendingDuplicateNavigation.get(removedTabId);
+    this.pendingDuplicateNavigation.delete(removedTabId);
+    if (pendingNavigation) this.pendingDuplicateNavigation.set(addedTabId, pendingNavigation);
     if (creationOrder !== undefined) {
       this.tabCreationOrder.set(addedTabId, creationOrder);
     }
@@ -942,6 +947,9 @@ class TabManager {
       for (const tabId of this.tabCreationOrder.keys()) {
         if (!liveTabIds.has(tabId)) this.tabCreationOrder.delete(tabId);
       }
+      for (const tabId of this.pendingDuplicateNavigation.keys()) {
+        if (!liveTabIds.has(tabId)) this.pendingDuplicateNavigation.delete(tabId);
+      }
 
       this.urlCache.clear();
       this.reverseUrlLookup.clear();
@@ -951,6 +959,9 @@ class TabManager {
         const parsedUrl = this._tryParseUrl(urlString);
         if (parsedUrl) {
           this._addUrlToCache(tab.id, parsedUrl, tab.windowId);
+          if (this._hasPendingTabNavigation(tab)) {
+            this.pendingDuplicateNavigation.set(tab.id, { url: parsedUrl.href, windowId: tab.windowId });
+          }
         }
       });
       return true;
@@ -1585,6 +1596,7 @@ class TabManager {
     const oldCachedInfo = this.urlCache.get(tab.id);
     
     if (!newUrlString || !(newUrlString.startsWith('http:') || newUrlString.startsWith('https:'))) {
+      this.pendingDuplicateNavigation.delete(tab.id);
       if (oldCachedInfo) {
         this._removeUrlFromCache(tab.id, oldCachedInfo.url);
       }
@@ -1593,6 +1605,7 @@ class TabManager {
 
     const newParsedUrl = this._tryParseUrl(newUrlString);
     if (!newParsedUrl) {
+        this.pendingDuplicateNavigation.delete(tab.id);
         if (oldCachedInfo) this._removeUrlFromCache(tab.id, oldCachedInfo.url);
         return;
     }
@@ -1605,11 +1618,21 @@ class TabManager {
       this._addUrlToCache(tab.id, newParsedUrl, tab.windowId);
     }
 
-    // A service worker can wake on the URL-change event and initialize its
-    // cache after Chrome has already exposed the destination URL. In that
-    // case the cache alone cannot reveal that this tab just became the
-    // duplicate, so preserve the event's explicit navigation signal.
-    if (currentBecameDuplicate || urlChanged || windowChanged) {
+    // A pending destination is not committed. Keep its navigation preference
+    // until a later event exposes the committed URL, even if the original
+    // onCreated/onUpdated handler has already completed.
+    if (this._hasPendingTabNavigation(tab)) {
+      this.pendingDuplicateNavigation.set(tab.id, { url: newParsedUrl.href, windowId: tab.windowId });
+      return;
+    }
+    const pendingNavigation = this.pendingDuplicateNavigation.get(tab.id);
+    this.pendingDuplicateNavigation.delete(tab.id);
+    const committedPendingNavigation = pendingNavigation?.url === newParsedUrl.href &&
+      pendingNavigation.windowId === tab.windowId;
+
+    // Preserve both the explicit navigation event and the earlier
+    // pending-navigation evidence when selecting the original surviving tab.
+    if (currentBecameDuplicate || urlChanged || windowChanged || committedPendingNavigation) {
       await this.checkForDuplicateAndFocusExisting(tab, { currentBecameDuplicate: true });
     } else if (tab.status === 'complete' && oldCachedInfo && oldCachedInfo.url.href === newParsedUrl.href) {
       await this.checkForDuplicateAndFocusExisting(tab, { currentBecameDuplicate: false });
@@ -1943,6 +1966,7 @@ chrome.tabs.onAttached.addListener(async (tabId, attachInfo) => {
 
 chrome.tabs.onDetached.addListener((tabId, detachInfo) => {
   pendingTabUpdateTokens.delete(tabId);
+  tabManager.pendingDuplicateNavigation.delete(tabId);
   const cachedInfo = tabManager.urlCache.get(tabId);
 
   if (!cachedInfo) return;

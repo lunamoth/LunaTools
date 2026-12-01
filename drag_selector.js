@@ -492,7 +492,11 @@
                             url.href.length <= MAX_URL_LENGTH && !seenUrls.has(url.href) &&
                             this.#hasVisibleLinkRect(element, selectionRect)) {
                             seenUrls.add(url.href);
-                            selected.add(element);
+                            // Freeze the URL that actually passed hit testing.
+                            // A yielded scan may outlive an href/DOM mutation.
+                            // Re-reading element.href afterward can open a URL
+                            // that never belonged to the selected rectangle.
+                            selected.add(url.href);
                             if (selected.size > MAX_URLS_PER_ACTION) {
                                 task.rescanStoppedAtLimit = true;
                                 return selected;
@@ -685,8 +689,9 @@
             const stats = { invalid: 0, duplicate: 0, overLimit: 0 };
             const { MAX_URLS_PER_ACTION, MAX_URL_LENGTH } = DragSelector.CONFIG.LIMITS;
 
-            for (const link of links) {
-                const parsed = this.#getLinkUrl(link);
+            for (const selectedUrl of links) {
+                let parsed;
+                try { parsed = new URL(selectedUrl); } catch (_) { parsed = null; }
                 if (!parsed) {
                     stats.invalid += 1;
                     continue;

@@ -80,7 +80,6 @@
 
     class UIController {
         #indicatorElement = null;
-        #indicatorHost = null;
         #toggleCallback;
         #indicatorId;
         #visibleClass;
@@ -94,7 +93,6 @@
         create() {
             const uiHost = document.body || document.documentElement;
             if (!uiHost) return;
-            this.#indicatorHost = uiHost;
 
             const existingOwnedIndicator = document.getElementById(this.#indicatorId);
             if (existingOwnedIndicator?.dataset?.lunatoolsVolumeBooster === 'indicator') {
@@ -125,11 +123,10 @@
         restoreAfterHostReplacement() {
             if (!this.#indicatorElement) return;
             const uiHost = document.body || document.documentElement;
-            if (!uiHost || uiHost === this.#indicatorHost) return;
-            // A SPA can replace the entire body. Retain the existing element
-            // and its trusted click handler instead of leaving the visible
-            // ON switch in the detached document tree.
-            this.#indicatorHost = uiHost;
+            if (!uiHost) return;
+            // A SPA can replace the entire body OR clear its descendants
+            // without changing the body object. Recover the original trusted
+            // click handler in either case; also recover a removed style node.
             if (!this.#indicatorElement.isConnected) uiHost.appendChild(this.#indicatorElement);
             this.#injectStyles();
         }
@@ -661,6 +658,7 @@
         #needsFullDocumentScan = false;
         #toggleInProgress = false;
         #domObserver = null;
+        #indicatorRestoreFrame = null;
         #observedMutationRoots = new Set();
         #boundHandleMediaReady = this.#handleMediaReady.bind(this);
 
@@ -900,8 +898,14 @@
                 // OFF 상태에서는 새 DOM의 ShadowRoot/하위 요소를 매번 전수
                 // 순회하지 않습니다. 기존에 처리했던 미디어 재삽입만 추적하고,
                 // 다음 ON 전환 때 문서의 접근 가능한 ShadowRoot를 한 번 재동기화합니다.
-                if (this.#isActivated && (removedNodes.length > 0 || addedNodes.length > 0)) {
-                    this.#uiController.restoreAfterHostReplacement();
+                if (this.#isActivated && (removedNodes.length > 0 || addedNodes.length > 0) &&
+                    this.#indicatorRestoreFrame === null) {
+                    // Coalesce restoration once per frame, not in a mutation
+                    // microtask loop if a page also keeps resetting its DOM.
+                    this.#indicatorRestoreFrame = window.requestAnimationFrame(() => {
+                        this.#indicatorRestoreFrame = null;
+                        if (this.#isActivated) this.#uiController.restoreAfterHostReplacement();
+                    });
                 }
                 if (removedNodes.length > 0) {
                     this.#audioProcessor.cleanupRemovedNodes(removedNodes);

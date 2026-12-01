@@ -1250,6 +1250,9 @@ async function lunaToolsWriteTextToClipboard(text) {
           this._debouncedProcessKey.cancel();
           return;
         }
+        // The latest key wins even if it has no valid destination (e.g. Left
+        // on page 1 immediately after Right). Never execute the earlier key.
+        this._debouncedProcessKey.cancel();
         const direction = event.key === KeyboardPageNavigator.KEY_ARROW_RIGHT ? 1 : -1;
 
         const currentUrl = window.location.href;
@@ -1285,6 +1288,9 @@ async function lunaToolsWriteTextToClipboard(text) {
         if (this.urlPageFinder.shouldIgnoreUrl(currentUrl)) {
           return;
         }
+        // The SPA can replace or hide rel=next/prev between keydown and
+        // this debounced callback, before observer invalidation fires.
+        this.domLinkFinder.invalidateCache();
         const targetUrl = this._determineTargetUrl(currentUrl, direction);
         const safeTargetUrl = KB_NAV_Utils.normalizeNavigationUrl(targetUrl);
         if (safeTargetUrl && safeTargetUrl !== currentUrl) {
@@ -1444,6 +1450,7 @@ async function lunaToolsWriteTextToClipboard(text) {
         muted: videoElement.muted,
         paused: videoElement.paused,
         playbackChanged: false,
+        muteRestorePending: false,
         restored: false
       };
     }
@@ -1488,10 +1495,7 @@ async function lunaToolsWriteTextToClipboard(text) {
       }
 
       if (state.playbackChanged) {
-        try {
-          videoElement.muted = state.muted;
-        } catch (_) {
-        }
+        this._restoreTemporaryMute(videoElement, state);
         if (state.paused && !videoElement.paused) {
           try {
             videoElement.pause();
@@ -1501,6 +1505,15 @@ async function lunaToolsWriteTextToClipboard(text) {
       }
 
       this._overrideStates.delete(videoElement);
+    }
+
+    _restoreTemporaryMute(videoElement, state) {
+      if (!state?.muteRestorePending) return;
+      try {
+        videoElement.muted = state.muted;
+        state.muteRestorePending = false;
+      } catch (_) {
+      }
     }
 
     async _ensureVideoReady(videoElement) {
@@ -1598,6 +1611,7 @@ async function lunaToolsWriteTextToClipboard(text) {
               let playbackTimedOut = false;
               try {
                   overrideState.playbackChanged = true;
+                  overrideState.muteRestorePending = !targetVideo.muted;
                   targetVideo.muted = true;
                   // play() can remain pending while a stream buffers. Bound
                   // this temporary playback attempt so it cannot retain the
@@ -1643,7 +1657,7 @@ async function lunaToolsWriteTextToClipboard(text) {
             // PiP available. Restore its original sound state as soon as PiP
             // starts; otherwise the entire PiP session stays unintentionally
             // silent until the user closes the floating player.
-            try { targetVideo.muted = overrideState.muted; } catch (_) {}
+            this._restoreTemporaryMute(targetVideo, overrideState);
           }
           if (!enteredPictureInPicture) {
             this._restoreVideoState(targetVideo, overrideState);
