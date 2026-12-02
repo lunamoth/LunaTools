@@ -202,6 +202,7 @@ function normalizeFrankfurterV2RatesResponse(candidate) {
       !CURRENCY_CODE_REGEX.test(quote) ||
       !isValidExchangeRateDate(date) ||
       !isPositiveFiniteNumber(rate) ||
+      (quote === EXCHANGE_RATE_BASE_CURRENCY && rate !== 1) ||
       Object.prototype.hasOwnProperty.call(rates, quote)
     ) {
       return null;
@@ -350,7 +351,9 @@ function normalizeExchangeRateTable(candidate) {
   for (const [rawCode, rawRate] of Object.entries(candidate.rates)) {
     const code = normalizeCurrencyCode(rawCode);
     const rate = Number(rawRate);
-    if (CURRENCY_CODE_REGEX.test(code) && Number.isFinite(rate) && rate > 0) {
+    // EUR is the table base, so an imported/corrupt EUR entry cannot
+    // override its identity rate and distort every EUR cross-rate.
+    if (code !== EXCHANGE_RATE_BASE_CURRENCY && CURRENCY_CODE_REGEX.test(code) && Number.isFinite(rate) && rate > 0) {
       rates[code] = rate;
     }
   }

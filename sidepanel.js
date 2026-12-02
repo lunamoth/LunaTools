@@ -5048,7 +5048,8 @@ document.addEventListener('DOMContentLoaded', function() {
         createdTabs,
         windowId,
         onGroupCreated = null,
-        onGroupConfigured = null
+        onGroupConfigured = null,
+        resolveOwnedTabId = tabId => tabId
       ) => {
         const groupsToRestore = new Map();
         createdTabs.forEach(({ savedTab, createdTabId }) => {
@@ -5072,7 +5073,10 @@ document.addEventListener('DOMContentLoaded', function() {
             throw new Error(CONSTANTS.MESSAGES.SESSION_TAB_GROUP_RESTORE_FAILED);
           }
           try {
-            const newGroupId = await chrome.tabs.group({ tabIds, createProperties: { windowId } });
+            // A placeholder may have been replaced while an earlier group was
+            // configured. Resolve its current owned ID just before grouping.
+            const currentTabIds = tabIds.map(resolveOwnedTabId);
+            const newGroupId = await chrome.tabs.group({ tabIds: currentTabIds, createProperties: { windowId } });
             if (typeof onGroupCreated === 'function') {
               tabIds.forEach(tabId => onGroupCreated(tabId, newGroupId));
             }
@@ -5167,6 +5171,7 @@ document.addEventListener('DOMContentLoaded', function() {
               ownedRestoreTab.initialLastAccessed = null;
               restoreOwnedTabsById.delete(removedTabId);
               restoreOwnedTabsById.set(addedTabId, ownedRestoreTab);
+              ownedRestoreTab.currentTabId = addedTabId;
               const replacementTab = { id: addedTabId, windowId: ownedRestoreTab.windowId };
               tabInteractionTracker.watch(replacementTab);
               if (ownedRestoreTab.movementTrackingStarted === true) {
@@ -5211,6 +5216,7 @@ document.addEventListener('DOMContentLoaded', function() {
             createdTabs.push({ savedTab: firstTab, createdTabId: createdFirstTab.id });
             const firstRestoreTab = {
               tabId: createdFirstTab.id,
+              currentTabId: createdFirstTab.id,
               windowId: createdWindowId,
               expectedUrl: firstTab.url,
               expectedPinned: Boolean(createdFirstTab.pinned),
@@ -5245,6 +5251,7 @@ document.addEventListener('DOMContentLoaded', function() {
               createdTabs.push({ savedTab, createdTabId: createdTab.id });
               const createdRestoreTab = {
                 tabId: createdTab.id,
+                currentTabId: createdTab.id,
                 windowId: createdWindowId,
                 expectedUrl: savedTab.url,
                 expectedPinned: Boolean(createdTab.pinned),
@@ -5275,6 +5282,13 @@ document.addEventListener('DOMContentLoaded', function() {
                   restoreTab.expectedGroupId = groupId;
                   restoreTab.expectedGroupSignature = expectedGroupSignature;
                 }
+              },
+              originalTabId => {
+                const restoreTab = windowRestoreTabs.find(item => item.tabId === originalTabId);
+                if (!restoreTab || !restoreOwnedTabsById.has(restoreTab.currentTabId)) {
+                  throw new Error('복원된 탭 그룹의 현재 탭을 확인하지 못했습니다.');
+                }
+                return restoreTab.currentTabId;
               }
             );
 
@@ -5298,37 +5312,53 @@ document.addEventListener('DOMContentLoaded', function() {
             // selected, moved, pinned, regrouped, or navigated during restoration
             // is never overwritten by the delayed URL assignment.
             for (const restoreTab of windowRestoreTabs) {
-              try {
-                const livePlaceholderTab = await chrome.tabs.get(restoreTab.tabId);
-                const placeholderStateIsSafe =
-                  livePlaceholderTab.windowId === restoreTab.windowId &&
-                  Boolean(livePlaceholderTab.pinned) === restoreTab.expectedPinned &&
-                  getSessionTabGroupId(livePlaceholderTab) === restoreTab.expectedGroupId &&
-                  getSessionTabSplitViewId(livePlaceholderTab) < 0 &&
-                  isRestorePlaceholder(livePlaceholderTab) &&
-                  !tabInteractionTracker.hasInteracted(restoreTab.tabId);
-
-                if (!placeholderStateIsSafe) {
-                  restoreTab.changedBeforeNavigation = true;
-                  throw new Error('복원 중 탭 상태가 변경되어 URL 적용을 중단했습니다.');
+              // The original ID stays immutable for reconciliation of duplicate
+              // removals. Only Chrome's onReplaced event can transfer ownership
+              // of the placeholder to a new ID; never follow a duplicate survivor
+              // to assign a URL, since that tab may belong to the user.
+              for (let attempt = 0; ; attempt += 1) {
+                if (attempt >= CONSTANTS.LIMITS.MAX_RESTORE_TABS) {
+                  throw new Error('복원 중 탭이 계속 교체되어 URL 적용을 중단했습니다.');
                 }
+                const tabId = restoreTab.currentTabId;
+                try {
+                  const livePlaceholderTab = await chrome.tabs.get(tabId);
+                  if (restoreTab.currentTabId !== tabId) continue;
+                  const placeholderStateIsSafe =
+                    livePlaceholderTab.windowId === restoreTab.windowId &&
+                    Boolean(livePlaceholderTab.pinned) === restoreTab.expectedPinned &&
+                    getSessionTabGroupId(livePlaceholderTab) === restoreTab.expectedGroupId &&
+                    getSessionTabSplitViewId(livePlaceholderTab) < 0 &&
+                    isRestorePlaceholder(livePlaceholderTab) &&
+                    restoreTab.interactedBeforeReplacement !== true &&
+                    !tabInteractionTracker.hasInteracted(tabId);
 
-                const navigatedTab = await chrome.tabs.update(restoreTab.tabId, {
-                  url: restoreTab.expectedUrl
-                });
-                if (!Number.isInteger(navigatedTab?.id) || navigatedTab.id !== restoreTab.tabId) {
-                  throw new Error('복원된 탭에 URL을 적용하지 못했습니다.');
+                  if (!placeholderStateIsSafe) {
+                    restoreTab.changedBeforeNavigation = true;
+                    throw new Error('복원 중 탭 상태가 변경되어 URL 적용을 중단했습니다.');
+                  }
+
+                  const navigatedTab = await chrome.tabs.update(tabId, {
+                    url: restoreTab.expectedUrl
+                  });
+                  if (!Number.isInteger(navigatedTab?.id) ||
+                      (navigatedTab.id !== tabId && navigatedTab.id !== restoreTab.currentTabId)) {
+                    throw new Error('복원된 탭에 URL을 적용하지 못했습니다.');
+                  }
+                  restoreTab.navigationApplied = true;
+                  break;
+                } catch (navigationError) {
+                  const message = String(navigationError?.message || '').toLowerCase();
+                  const tabAlreadyGone = message.includes('no tab with id') ||
+                    message.includes('invalid tab id') || message.includes('tab id not found');
+                  if (!tabAlreadyGone) throw navigationError;
+                  if (restoreTab.currentTabId !== tabId) continue;
+                  // Defer only missing-tab errors. Final verification requires
+                  // a confirmed replacement and its live same-window survivor;
+                  // an unrelated disappearance or API error is still fatal.
+                  restoreTab.navigationFailed = true;
+                  break;
                 }
-                restoreTab.navigationApplied = true;
-              } catch (navigationError) {
-                const message = String(navigationError?.message || '').toLowerCase();
-                const tabAlreadyGone = message.includes('no tab with id') ||
-                  message.includes('invalid tab id') || message.includes('tab id not found');
-                if (!tabAlreadyGone) throw navigationError;
-                // Defer only missing-tab errors. Final verification requires
-                // a confirmed replacement and its live same-window survivor;
-                // an unrelated disappearance or API error is still fatal.
-                restoreTab.navigationFailed = true;
               }
             }
           }
@@ -5345,7 +5375,7 @@ document.addEventListener('DOMContentLoaded', function() {
               return {
                 tabId, windowId: restoreTab.windowId,
                 url: restoreTab.expectedUrl,
-                navigationFailed: restoreTab.navigationFailed === true && tabId === restoreTab.tabId
+                navigationFailed: restoreTab.navigationFailed === true && tabId === restoreTab.currentTabId
               };
             });
             const knownReplacementCount = tabReplacements.size;

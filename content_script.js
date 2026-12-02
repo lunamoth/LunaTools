@@ -2485,6 +2485,7 @@ async function lunaToolsWriteTextToClipboard(text) {
         parse: function(inputText) {
             const results = [];
             let match;
+            let rangeDateContext = null;
             REGEXES.TIME_EXTRACTION_PATTERN.lastIndex = 0;
 
             while ((match = REGEXES.TIME_EXTRACTION_PATTERN.exec(inputText)) !== null) {
@@ -2501,10 +2502,28 @@ async function lunaToolsWriteTextToClipboard(text) {
                     }
                 }
                 // A numeric operand is not a standalone clock time (10^3 UTC).
-                if (COMPOUND_NUMERIC_LEFT_CONTEXT_REGEX.test(inputText.slice(0, match.index)) ||
-                    COMPOUND_NUMERIC_RIGHT_CONTEXT_REGEX.test(inputText.slice(REGEXES.TIME_EXTRACTION_PATTERN.lastIndex))) {
+                const leftContext = inputText.slice(0, match.index);
+                const rightContext = inputText.slice(REGEXES.TIME_EXTRACTION_PATTERN.lastIndex);
+                const rangeSeparator = /^[^\S\r\n]*[-\u2212\uFE63\uFF0D\u2010-\u2015~～][^\S\r\n]+/u.exec(rightContext);
+                // A dash between two complete timezone-qualified clocks is a
+                // time range, not multiplication/subtraction of bare numbers.
+                // Require a complete second match immediately after it; an
+                // incomplete expression such as "10:00 UTC - 3" stays rejected.
+                let nextRangeClock = null;
+                if (rangeSeparator) {
+                    const nextClockRegex = new RegExp(REGEXES.TIME_EXTRACTION_PATTERN.source,
+                        REGEXES.TIME_EXTRACTION_PATTERN.flags.replace('g', '') + 'y');
+                    nextClockRegex.lastIndex = REGEXES.TIME_EXTRACTION_PATTERN.lastIndex + rangeSeparator[0].length;
+                    nextRangeClock = nextClockRegex.exec(inputText);
+                }
+                if (COMPOUND_NUMERIC_LEFT_CONTEXT_REGEX.test(leftContext) ||
+                    (COMPOUND_NUMERIC_RIGHT_CONTEXT_REGEX.test(rightContext) && !nextRangeClock)) {
                     continue;
                 }
+                const inheritedRangeDate = rangeDateContext?.index === match.index &&
+                    !dateParts.some(Boolean) && rangeDateContext.zone === tzStr.toUpperCase().replace(/\s+/gu, ' ').trim()
+                    ? rangeDateContext : null;
+                rangeDateContext = null;
                 const [
                     monthNameStr, dayNameStr, yearNameStr,
                     dayFirstStr, monthFirstNameStr, yearDayFirstStr,
@@ -2515,10 +2534,13 @@ async function lunaToolsWriteTextToClipboard(text) {
 
                 let year, monthIndex, day;
                 let parsedDateSuccessfully = false;
-                const hasExplicitDate = Boolean(monthNameStr || dayFirstStr || monthKoreanStr || yearYMDStr || part1MDYStr);
+                const hasExplicitDate = Boolean(inheritedRangeDate || monthNameStr || dayFirstStr || monthKoreanStr || yearYMDStr || part1MDYStr);
 
                 const today = new Date();
-                if (monthNameStr || dayFirstStr) {
+                if (inheritedRangeDate) {
+                    ({ year, monthIndex, day } = inheritedRangeDate);
+                    parsedDateSuccessfully = true;
+                } else if (monthNameStr || dayFirstStr) {
                     const explicitYear = yearNameStr || yearDayFirstStr;
                     year = explicitYear ? parseInt(explicitYear, 10) : today.getFullYear();
                     if (explicitYear && explicitYear.length === 2) year += (year < 70 ? 2000 : 1900);
@@ -2702,6 +2724,15 @@ async function lunaToolsWriteTextToClipboard(text) {
                     }
                 }
 
+                const sourceClockSeconds = (rollsToNextDay ? 24 : hour) * 3600 + minute * 60 + second;
+                if (inheritedRangeDate && sourceClockSeconds < inheritedRangeDate.sourceClockSeconds) {
+                    const followingDay = new Date(Date.UTC(year, monthIndex, day));
+                    followingDay.setUTCDate(followingDay.getUTCDate() + 1);
+                    year = followingDay.getUTCFullYear();
+                    monthIndex = followingDay.getUTCMonth();
+                    day = followingDay.getUTCDate();
+                }
+                const rangeSourceDate = { year, monthIndex, day };
                 if (rollsToNextDay) {
                     const nextDate = new Date(Date.UTC(year, monthIndex, day));
                     nextDate.setUTCDate(nextDate.getUTCDate() + 1);
@@ -2714,6 +2745,13 @@ async function lunaToolsWriteTextToClipboard(text) {
                     ? this._getOffsetStringsForIANA(resolvedIanaTimeZone, year, monthIndex, day, hour, minute)
                     : [resolvedTzOffsetString];
                 if (resolvedOffsets.length === 0) continue;
+                if (nextRangeClock && hasExplicitDate) {
+                    rangeDateContext = {
+                        index: nextRangeClock.index,
+                        zone: tzStr.toUpperCase().replace(/\s+/gu, ' ').trim(),
+                        ...rangeSourceDate, sourceClockSeconds
+                    };
+                }
 
                 for (const offsetString of resolvedOffsets) {
                     try {
@@ -3688,6 +3726,16 @@ async function lunaToolsWriteTextToClipboard(text) {
             if (!Number.isFinite(number)) return "";
             if (number === 0) return forceWonSuffix ? "0" + UI_STRINGS.KOREAN_WON_UNIT : "0";
 
+            // Preserve non-zero won amounts even below one hundredth of a won.
+            // For values past Number's safe integer range, do not decompose
+            // their binary rounding error into invented 조/억/만/원 digits.
+            if (Math.abs(number) < 0.01) {
+                return Formatter.formatConvertedUnitNumber(number, 2) + UI_STRINGS.KOREAN_WON_UNIT;
+            }
+            if (Math.abs(number) > Number.MAX_SAFE_INTEGER) {
+                return number.toExponential(14) + UI_STRINGS.KOREAN_WON_UNIT;
+            }
+
             const preparedNum = Formatter.prepareNumberForKoreanFormatting(number);
             if (preparedNum === null) return "";
             if (preparedNum === 0 && number !== 0) {
@@ -3887,7 +3935,8 @@ async function lunaToolsWriteTextToClipboard(text) {
             for (const [rawCode, rawRate] of Object.entries(candidate.rates)) {
                 const code = ApiService._normalizeCurrencyCode(rawCode);
                 const rate = Number(rawRate);
-                if (/^[A-Z]{3}$/.test(code) && Number.isFinite(rate) && rate > 0) {
+                if (code !== Config.EXCHANGE_RATE_BASE_CURRENCY &&
+                    /^[A-Z]{3}$/.test(code) && Number.isFinite(rate) && rate > 0) {
                     rates[code] = rate;
                 }
             }
