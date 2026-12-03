@@ -384,6 +384,7 @@ async function lunaToolsWriteTextToClipboard(text) {
   let siteSettingsRecheckerInitialized = false;
   let lastSiteSettingsHref = '';
   let siteSettingsCheckGeneration = 0;
+  let siteSettingsRetryNeeded = false;
 
   function isCurrentSiteSettingsCheck(checkGeneration, checkedHref) {
     return checkGeneration === siteSettingsCheckGeneration && window.location.href === checkedHref;
@@ -413,6 +414,7 @@ async function lunaToolsWriteTextToClipboard(text) {
     }
 
     const checkGeneration = ++siteSettingsCheckGeneration;
+    siteSettingsRetryNeeded = false;
     let currentUrl;
     try {
       currentUrl = new URL(window.location.href);
@@ -426,8 +428,10 @@ async function lunaToolsWriteTextToClipboard(text) {
 
     const checkedHref = currentUrl.href;
 
+    let settingsRead = false;
     try {
       const { lockedSites = [], blockedSites = [] } = await chrome.storage.sync.get(['lockedSites', 'blockedSites']);
+      settingsRead = true;
 
       // A storage read can finish after an SPA navigation or a newer settings check.
       // Never apply a result that was calculated for an earlier URL/state.
@@ -449,6 +453,8 @@ async function lunaToolsWriteTextToClipboard(text) {
       // 현재 URL/검사 세대가 여전히 유효할 때만 fail-safe로 해제합니다.
       if (isCurrentSiteSettingsCheck(checkGeneration, checkedHref)) {
         setSiteLockEnabled(false);
+        // 읽기 오류가 해소되면 같은 페이지에서도 설정이 다시 적용되어야 합니다.
+        siteSettingsRetryNeeded = !settingsRead && Boolean(chrome.runtime?.id);
       }
     }
 
@@ -466,9 +472,9 @@ async function lunaToolsWriteTextToClipboard(text) {
       void applySiteSettingsAndCheckIfBlocked();
     };
 
-    const recheckIfUrlChanged = () => {
+    const recheckIfNeeded = () => {
       const currentHref = window.location.href;
-      if (currentHref !== lastSiteSettingsHref) {
+      if (currentHref !== lastSiteSettingsHref || siteSettingsRetryNeeded) {
         lastSiteSettingsHref = currentHref;
         recheckSiteSettings();
       }
@@ -477,8 +483,8 @@ async function lunaToolsWriteTextToClipboard(text) {
     window.addEventListener('pageshow', recheckSiteSettings, true);
     window.addEventListener('popstate', recheckSiteSettings, true);
     window.addEventListener('hashchange', recheckSiteSettings, true);
-    document.addEventListener('visibilitychange', recheckIfUrlChanged, true);
-    setInterval(recheckIfUrlChanged, SITE_SETTINGS_RECHECK_INTERVAL_MS);
+    document.addEventListener('visibilitychange', recheckIfNeeded, true);
+    setInterval(recheckIfNeeded, SITE_SETTINGS_RECHECK_INTERVAL_MS);
 
     try {
       chrome.storage.onChanged.addListener((changes, areaName) => {
@@ -2485,13 +2491,15 @@ async function lunaToolsWriteTextToClipboard(text) {
         parse: function(inputText) {
             const results = [];
             let match;
-            let rangeDateContext = null;
+            let rangeContext = null;
             REGEXES.TIME_EXTRACTION_PATTERN.lastIndex = 0;
 
             while ((match = REGEXES.TIME_EXTRACTION_PATTERN.exec(inputText)) !== null) {
                 let originalMatch = match[0];
                 let dateParts = match.slice(1, -6);
                 let [koreanAmPmStr, hourStr, minuteStr, secondStr, ampmStr, tzStr] = match.slice(-6);
+                const previousRange = rangeContext?.index === match.index ? rangeContext : null;
+                rangeContext = null;
                 if (!dateParts.some(Boolean)) {
                     const tail = inputText.slice(REGEXES.TIME_EXTRACTION_PATTERN.lastIndex);
                     const trailingDate = this._readDateAfterClock(tail);
@@ -2516,14 +2524,10 @@ async function lunaToolsWriteTextToClipboard(text) {
                     nextClockRegex.lastIndex = REGEXES.TIME_EXTRACTION_PATTERN.lastIndex + rangeSeparator[0].length;
                     nextRangeClock = nextClockRegex.exec(inputText);
                 }
-                if (COMPOUND_NUMERIC_LEFT_CONTEXT_REGEX.test(leftContext) ||
+                if ((!previousRange && COMPOUND_NUMERIC_LEFT_CONTEXT_REGEX.test(leftContext)) ||
                     (COMPOUND_NUMERIC_RIGHT_CONTEXT_REGEX.test(rightContext) && !nextRangeClock)) {
                     continue;
                 }
-                const inheritedRangeDate = rangeDateContext?.index === match.index &&
-                    !dateParts.some(Boolean) && rangeDateContext.zone === tzStr.toUpperCase().replace(/\s+/gu, ' ').trim()
-                    ? rangeDateContext : null;
-                rangeDateContext = null;
                 const [
                     monthNameStr, dayNameStr, yearNameStr,
                     dayFirstStr, monthFirstNameStr, yearDayFirstStr,
@@ -2534,13 +2538,10 @@ async function lunaToolsWriteTextToClipboard(text) {
 
                 let year, monthIndex, day;
                 let parsedDateSuccessfully = false;
-                const hasExplicitDate = Boolean(inheritedRangeDate || monthNameStr || dayFirstStr || monthKoreanStr || yearYMDStr || part1MDYStr);
+                const hasWrittenDate = dateParts.some(Boolean);
 
                 const today = new Date();
-                if (inheritedRangeDate) {
-                    ({ year, monthIndex, day } = inheritedRangeDate);
-                    parsedDateSuccessfully = true;
-                } else if (monthNameStr || dayFirstStr) {
+                if (monthNameStr || dayFirstStr) {
                     const explicitYear = yearNameStr || yearDayFirstStr;
                     year = explicitYear ? parseInt(explicitYear, 10) : today.getFullYear();
                     if (explicitYear && explicitYear.length === 2) year += (year < 70 ? 2000 : 1900);
@@ -2705,7 +2706,12 @@ async function lunaToolsWriteTextToClipboard(text) {
                 // A time without a date, and a month/day without a year, use
                 // the source timezone's current calendar. Around New Year the
                 // browser and source may already be in different years.
-                if (!hasExplicitDate || (monthNameStr && !yearNameStr) ||
+                const sourceZone = resolvedIanaTimeZone || this._parseGmtOffsetMinutes(resolvedTzOffsetString);
+                const inheritedRangeDate = !hasWrittenDate && previousRange?.zone === sourceZone ? previousRange : null;
+                const hasExplicitDate = hasWrittenDate || inheritedRangeDate?.hasExplicitDate === true;
+                if (inheritedRangeDate) {
+                    ({ year, monthIndex, day } = inheritedRangeDate);
+                } else if (!hasWrittenDate || (monthNameStr && !yearNameStr) ||
                     (dayFirstStr && !yearDayFirstStr) || (monthKoreanStr && !yearKoreanStr) ||
                     (part1MDYStr && !yearMDYStr)) {
                     const currentSourceOffsetString = resolvedIanaTimeZone
@@ -2716,7 +2722,7 @@ async function lunaToolsWriteTextToClipboard(text) {
 
                     const currentSourceCalendar = new Date(today.getTime() + (currentSourceOffsetMinutes * 60 * 1000));
                     year = currentSourceCalendar.getUTCFullYear();
-                    if (!hasExplicitDate) {
+                    if (!hasWrittenDate) {
                         monthIndex = currentSourceCalendar.getUTCMonth();
                         day = currentSourceCalendar.getUTCDate();
                     } else if (!this._isValidDate(year, monthIndex, day)) {
@@ -2745,11 +2751,11 @@ async function lunaToolsWriteTextToClipboard(text) {
                     ? this._getOffsetStringsForIANA(resolvedIanaTimeZone, year, monthIndex, day, hour, minute)
                     : [resolvedTzOffsetString];
                 if (resolvedOffsets.length === 0) continue;
-                if (nextRangeClock && hasExplicitDate) {
-                    rangeDateContext = {
+                if (nextRangeClock) {
+                    rangeContext = {
                         index: nextRangeClock.index,
-                        zone: tzStr.toUpperCase().replace(/\s+/gu, ' ').trim(),
-                        ...rangeSourceDate, sourceClockSeconds
+                        zone: sourceZone,
+                        ...rangeSourceDate, sourceClockSeconds, hasExplicitDate
                     };
                 }
 
@@ -4869,37 +4875,39 @@ async function lunaToolsWriteTextToClipboard(text) {
             return transform;
         }
 
-        #captureOriginalStyle(video) {
-            const computedStyle = window.getComputedStyle(video);
-            const computedTransform = computedStyle.transform;
-            const computedWillChange = computedStyle.willChange;
-
-            return {
-                step: 0,
-                baseTransform: computedTransform && computedTransform !== 'none' ? computedTransform : '',
-                activeWillChange: computedWillChange && computedWillChange !== 'auto'
-                    ? [...new Set(computedWillChange.split(',').map(value => value.trim()).filter(Boolean).concat('transform'))].join(', ')
-                    : 'transform',
-                originalTransform: video.style.getPropertyValue('transform'),
-                originalTransformPriority: video.style.getPropertyPriority('transform'),
-                originalWillChange: video.style.getPropertyValue('will-change'),
-                originalWillChangePriority: video.style.getPropertyPriority('will-change'),
-                activeTransform: '',
-                styleObserver: null,
-                reapplyFrame: null
-            };
+        #ownsInlineStyle(video, property, declaration) {
+            return video.style.getPropertyValue(property) === declaration.appliedValue &&
+                video.style.getPropertyPriority(property) === 'important';
         }
 
         #writeRotationStyle(video, state) {
-            // X and other dynamic players may replace the complete style attribute.
-            // Only write when necessary so observing our own changes cannot loop.
-            if (video.style.getPropertyValue('transform') !== state.activeTransform ||
-                video.style.getPropertyPriority('transform') !== 'important') {
-                video.style.setProperty('transform', state.activeTransform, 'important');
+            // Some players rewrite their inline styles while a video is rotated.
+            // Capture the player's latest declarations before reapplying the rotation.
+            const computedStyle = window.getComputedStyle(video);
+            for (const [property, declaration] of Object.entries(state.styles)) {
+                if (this.#ownsInlineStyle(video, property, declaration)) continue;
+                declaration.pageValue = video.style.getPropertyValue(property);
+                declaration.pagePriority = video.style.getPropertyPriority(property);
+                declaration.computedValue = computedStyle.getPropertyValue(property);
             }
-            if (video.style.getPropertyValue('will-change') !== state.activeWillChange ||
-                video.style.getPropertyPriority('will-change') !== 'important') {
-                video.style.setProperty('will-change', state.activeWillChange, 'important');
+
+            const baseTransform = state.styles.transform.computedValue;
+            const baseWillChange = state.styles['will-change'].computedValue;
+            const rotationTransform = this.#calculateTransform(state.step, video);
+            const willChange = baseWillChange && baseWillChange !== 'auto'
+                ? baseWillChange.split(',').map(value => value.trim()).filter(Boolean)
+                : [];
+            const overrides = {
+                transform: [baseTransform !== 'none' ? baseTransform : '', rotationTransform].filter(Boolean).join(' '),
+                'will-change': [...new Set([...willChange, 'transform'])].join(', ')
+            };
+            for (const [property, value] of Object.entries(overrides)) {
+                if (video.style.getPropertyValue(property) !== value ||
+                    video.style.getPropertyPriority(property) !== 'important') {
+                    video.style.setProperty(property, value, 'important');
+                }
+                // Use the browser's serialized value to recognize our own write.
+                state.styles[property].appliedValue = video.style.getPropertyValue(property);
             }
         }
 
@@ -4908,10 +4916,9 @@ async function lunaToolsWriteTextToClipboard(text) {
             state.styleObserver = new MutationObserver(() => {
                 if (this.#rotationState.get(video) !== state || !video.isConnected ||
                     state.reapplyFrame !== null) return;
-                const hasRotationStyle = video.style.getPropertyValue('transform') === state.activeTransform &&
-                    video.style.getPropertyPriority('transform') === 'important' &&
-                    video.style.getPropertyValue('will-change') === state.activeWillChange &&
-                    video.style.getPropertyPriority('will-change') === 'important';
+                const hasRotationStyle = Object.entries(state.styles).every(([property, declaration]) =>
+                    this.#ownsInlineStyle(video, property, declaration)
+                );
                 if (hasRotationStyle) return;
                 // Coalesce player updates; never fight an opposing style writer
                 // in an unbounded MutationObserver microtask loop.
@@ -4931,21 +4938,23 @@ async function lunaToolsWriteTextToClipboard(text) {
                 window.cancelAnimationFrame(state.reapplyFrame);
                 state.reapplyFrame = null;
             }
-            if (state.originalTransform) {
-                video.style.setProperty('transform', state.originalTransform, state.originalTransformPriority);
-            } else {
-                video.style.removeProperty('transform');
-            }
-
-            if (state.originalWillChange) {
-                video.style.setProperty('will-change', state.originalWillChange, state.originalWillChangePriority);
-            } else {
-                video.style.removeProperty('will-change');
+            for (const [property, declaration] of Object.entries(state.styles)) {
+                if (!this.#ownsInlineStyle(video, property, declaration)) continue;
+                if (declaration.pageValue) {
+                    video.style.setProperty(property, declaration.pageValue, declaration.pagePriority);
+                } else {
+                    video.style.removeProperty(property);
+                }
             }
         }
 
         #applyRotation(video) {
-            const state = this.#rotationState.get(video) ?? this.#captureOriginalStyle(video);
+            const state = this.#rotationState.get(video) ?? {
+                step: 0,
+                styles: { transform: {}, 'will-change': {} },
+                styleObserver: null,
+                reapplyFrame: null
+            };
             const nextStep = (state.step + 1) % VideoRotator.#CONFIG.ROTATION_STEPS;
 
             if (nextStep === 0) {
@@ -4954,12 +4963,6 @@ async function lunaToolsWriteTextToClipboard(text) {
                 return;
             }
 
-            const rotationTransform = this.#calculateTransform(nextStep, video);
-            const transformStyle = [state.baseTransform, rotationTransform].filter(Boolean).join(' ');
-
-            // Use a temporary important declaration so author styles cannot suppress the requested rotation.
-            // The exact pre-existing inline declarations and priorities are restored after the fourth step.
-            state.activeTransform = transformStyle;
             state.step = nextStep;
             this.#rotationState.set(video, state);
             this.#writeRotationStyle(video, state);

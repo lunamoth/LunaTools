@@ -1189,10 +1189,14 @@ document.addEventListener('DOMContentLoaded', function() {
         const Modal = {
             resolve: null,
             _keydownListener: null,
+            _returnFocus: null,
+            isOpen() {
+                return UI.modalOverlay.classList.contains('visible');
+            },
             show(config) {
                 // Resolve any previous modal before replacing it. Otherwise the
                 // previous caller can remain suspended forever.
-                if (this.resolve || UI.modalOverlay?.classList.contains('visible')) {
+                if (this.resolve || this.isOpen()) {
                     this.hide(undefined);
                 }
                 UI.modalHeader.textContent = config.title;
@@ -1240,14 +1244,17 @@ document.addEventListener('DOMContentLoaded', function() {
                     });
                     UI.modalFooter.appendChild(newButtonWrapper);
                 }
+                this._returnFocus = UI.mainContainer.contains(document.activeElement) ? document.activeElement : null;
+                UI.mainContainer.inert = true;
+                UI.modalOverlay.tabIndex = -1;
                 UI.modalOverlay.classList.add('visible');
                 const input = UI.modalBody.querySelector('input');
-                if (input) setTimeout(() => input.focus(), 50);
+                (input || UI.modalOverlay).focus({ preventScroll: true });
                 if (this._keydownListener) {
                     document.removeEventListener('keydown', this._keydownListener);
                 }
                 this._keydownListener = (e) => {
-                    if (!pane.classList.contains('active') || !UI.modalOverlay.classList.contains('visible') ||
+                    if (!pane.classList.contains('active') || !this.isOpen() ||
                         e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
                     if (e.key === 'Enter') {
                         if (!(e.target instanceof Element) || !pane.contains(e.target)) return;
@@ -1275,13 +1282,19 @@ document.addEventListener('DOMContentLoaded', function() {
                 return new Promise(resolve => { this.resolve = resolve; });
             },
             hide(result) {
+                const returnFocus = UI.modalOverlay.contains(document.activeElement) ? this._returnFocus : null;
+                this._returnFocus = null;
                 UI.modalOverlay.classList.remove('visible');
+                UI.mainContainer.inert = false;
                 if (this._keydownListener) {
                     document.removeEventListener('keydown', this._keydownListener);
                     this._keydownListener = null;
                 }
                 const customButtonWrapper = UI.modalFooter.querySelector('.custom-buttons');
                 if (customButtonWrapper) customButtonWrapper.remove();
+                if (returnFocus?.isConnected && pane.classList.contains('active')) {
+                    returnFocus.focus({ preventScroll: true });
+                }
                 if (this.resolve) this.resolve(result);
                 this.resolve = null;
             }
@@ -2394,8 +2407,10 @@ document.addEventListener('DOMContentLoaded', function() {
         };
 
         const handleLoadList = async () => {
+            if (state.currentView !== 'input') return;
             const listNameToLoad = UI.savedListsDropdown ? UI.savedListsDropdown.value : null;
             const loadGeneration = ++listLoadGeneration;
+            const loadRunId = state.currentRunId;
             const editorSnapshot = captureListEditorState();
 
             // Enter on the currently selected list also reloads its saved data.
@@ -2428,9 +2443,10 @@ document.addEventListener('DOMContentLoaded', function() {
 
             const canApplyLoadedList = () => {
                 if (loadGeneration !== listLoadGeneration) return false;
-                if (isListEditorUnchanged(editorSnapshot)) return true;
+                if (state.currentView === 'input' && state.currentRunId === loadRunId &&
+                    isListEditorUnchanged(editorSnapshot)) return true;
                 if (UI.savedListsDropdown) UI.savedListsDropdown.value = state.loadedListName || '';
-                Toast.show('목록을 불러오는 동안 편집 내용이 변경되어 현재 입력을 유지했습니다. 다시 시도해주세요.', 'info', 5000);
+                Toast.show('목록을 불러오는 동안 편집 또는 실행 상태가 변경되어 현재 입력을 유지했습니다. 다시 시도해주세요.', 'info', 5000);
                 return false;
             };
             if (!canApplyLoadedList()) return;
@@ -3420,14 +3436,14 @@ document.addEventListener('DOMContentLoaded', function() {
 
         const startProcess = async () => {
             if (!UI.urlInput || !state.runOptionsReady || runOptionRefreshNeeded ||
-                pendingRunOptionWrites > 0 || state.isPreparingRun || state.currentView !== 'input') return;
+                pendingRunOptionWrites > 0 || state.isPreparingRun || state.currentView !== 'input' || Modal.isOpen()) return;
             const editorSnapshot = captureListEditorState();
             const verifyStoredList = Boolean(editorSnapshot.loadedListName) && !state.isDirty;
             const expectedStoredUrls = state.originalLoadedListUrls;
             const initialRunId = state.currentRunId;
             const sortAtStart = Boolean(UI.sortUrlsBeforeRunCheckbox?.checked);
             const deduplicateAtStart = Boolean(UI.removeDuplicatesCheckbox?.checked);
-            const preparationCancelled = () => state.currentView !== 'input' || runOptionRefreshNeeded ||
+            const preparationCancelled = () => state.currentView !== 'input' || Modal.isOpen() || runOptionRefreshNeeded ||
                 pendingRunOptionWrites > 0 ||
                 state.currentRunId !== initialRunId || !isListEditorUnchanged(editorSnapshot) ||
                 Boolean(UI.sortUrlsBeforeRunCheckbox?.checked) !== sortAtStart ||
