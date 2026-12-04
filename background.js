@@ -4,6 +4,7 @@ const FETCH_EXCHANGE_RATE_ACTION = "fetchLunaToolsExchangeRate";
 const REFRESH_EXCHANGE_RATE_TABLE_ACTION = "refreshLunaToolsExchangeRateTable";
 const API_TIMEOUT_MS_EXCHANGE_RATE = 7000;
 const EXCHANGE_RATE_STORAGE_KEY = "lunaToolsExchangeRateTableV1";
+const EXCHANGE_RATE_FAILURE_KEY = "lunaToolsExchangeRateRefreshFailure";
 const EXCHANGE_RATE_SCHEMA_VERSION = 1;
 const EXCHANGE_RATE_BASE_CURRENCY = "EUR";
 const EXCHANGE_RATE_SOURCE = 'Frankfurter v2 (ECB)';
@@ -41,6 +42,7 @@ const DUPLICATE_TAB_REMOVED_ACTION = 'duplicateTabRemoved';
 const MAX_RECONCILE_TAB_REFERENCES = 300;
 
 let exchangeRateRefreshPromise = null;
+let lastExchangeRateRefreshFailure;
 let unsavedExchangeRateTable = null;
 let tabCountBadgeUpdatePromise = null;
 let tabCountBadgeUpdateRequested = false;
@@ -327,6 +329,37 @@ function wasExchangeRateTableCheckedRecently(table, now = Date.now()) {
   return age >= 0 && age < EXCHANGE_RATE_STALE_RETRY_INTERVAL_MS;
 }
 
+async function didExchangeRateRefreshFailRecently() {
+  if (lastExchangeRateRefreshFailure === undefined) {
+    let storedFailure = null;
+    try {
+      const stored = await chrome.storage.session.get(EXCHANGE_RATE_FAILURE_KEY);
+      storedFailure = Number.isFinite(stored[EXCHANGE_RATE_FAILURE_KEY]) ? stored[EXCHANGE_RATE_FAILURE_KEY] : null;
+    } catch (_) {
+      // Keep retry protection in this worker if session storage is unavailable.
+    }
+    if (lastExchangeRateRefreshFailure === undefined) lastExchangeRateRefreshFailure = storedFailure;
+  }
+  if (lastExchangeRateRefreshFailure === null) return false;
+  const age = Date.now() - lastExchangeRateRefreshFailure;
+  return age >= 0 && age < EXCHANGE_RATE_STALE_RETRY_INTERVAL_MS;
+}
+
+async function rememberExchangeRateRefreshOutcome(failure) {
+  if (lastExchangeRateRefreshFailure === failure) return;
+  lastExchangeRateRefreshFailure = failure;
+  try {
+    // Session storage survives waking a new MV3 worker and expires on browser restart.
+    if (failure === null) {
+      await chrome.storage.session.remove(EXCHANGE_RATE_FAILURE_KEY);
+    } else {
+      await chrome.storage.session.set({ [EXCHANGE_RATE_FAILURE_KEY]: failure });
+    }
+  } catch (_) {
+    // The rate data and memory backoff remain usable.
+  }
+}
+
 function normalizeExchangeRateTable(candidate) {
   if (!candidate || typeof candidate !== 'object') return null;
 
@@ -479,6 +512,7 @@ async function fetchAndStoreExchangeRateTable() {
       if (!table) {
         throw new Error('API response error: Invalid or incomplete exchange-rate table.');
       }
+      await rememberExchangeRateRefreshOutcome(null);
 
       // A valid response can still be older than the table already saved
       // (e.g. provider lag or a temporary upstream rollback). Never replace
@@ -498,6 +532,7 @@ async function fetchAndStoreExchangeRateTable() {
       }
       return table;
     } catch (error) {
+      await rememberExchangeRateRefreshOutcome(Date.now());
       throw normalizeExchangeRateError(error);
     } finally {
       clearTimeout(timeoutId);
@@ -514,6 +549,7 @@ async function refreshExchangeRateTableIfNeeded({ force = false } = {}) {
   if (!force && isExchangeRateTableFresh(storedTable)) {
     return storedTable;
   }
+  if (!force && storedTable && await didExchangeRateRefreshFailRecently()) return storedTable;
   // 게시 직후 공급처 반영이 늦는 경우, 같은 오래된 기준일을 매번 재요청하지 않도록 잠시 대기합니다.
   if (
     !force &&
@@ -548,10 +584,11 @@ async function getExchangeRateForResponse(fromCurrency, toCurrency, { forceRefre
   const recentlyChecked = !!table && wasExchangeRateTableCheckedRecently(table);
   let stale = !!table && !isExchangeRateTableFresh(table);
   let refreshing = false;
+  const waitingToRetry = !forceRefresh && stale && await didExchangeRateRefreshFailRecently();
 
   // 기준일이 기대 최신일보다 뒤처졌다면 단순 백그라운드 갱신이 아니라 이번 변환에서 갱신을 기다립니다.
   // 단, 방금 확인했는데 공급처가 아직 갱신되지 않은 경우에는 15분 동안 재요청을 억제합니다.
-  const shouldAwaitRefresh = forceRefresh || !table || (!dataCurrent && !recentlyChecked);
+  const shouldAwaitRefresh = forceRefresh || !table || (!dataCurrent && !recentlyChecked && !waitingToRetry);
 
   if (shouldAwaitRefresh) {
     try {
@@ -562,7 +599,7 @@ async function getExchangeRateForResponse(fromCurrency, toCurrency, { forceRefre
       stale = true;
     }
   } else if (stale) {
-    if (dataCurrent) {
+    if (dataCurrent && !waitingToRetry) {
       // 기준일은 최신이지만 장시간 재검증하지 않은 경우에만 기존 값을 즉시 반환하고 뒤에서 확인합니다.
       refreshing = true;
       void fetchAndStoreExchangeRateTable().catch((error) => {
@@ -1338,9 +1375,13 @@ class TabManager {
     });
     if (!(await ensureTabCacheInitialized())) throw new Error('탭 목록을 확인하지 못했습니다.');
 
-    const windows = new Set(references.map(reference => reference.windowId));
+    const referenceIdsByWindow = new Map();
+    for (const { windowId, tabId } of references) {
+      if (!referenceIdsByWindow.has(windowId)) referenceIdsByWindow.set(windowId, new Set());
+      referenceIdsByWindow.get(windowId).add(tabId);
+    }
     const tabsByWindow = new Map();
-    for (const windowId of windows) {
+    for (const [windowId, referenceIds] of referenceIdsByWindow) {
       // Await the common cleaner, including a navigation event already in
       // flight. No restoration exemption or protection state is involved.
       await Promise.all([...this.duplicateOperationQueues.entries()]
@@ -1350,7 +1391,11 @@ class TabManager {
       const tabsByUrl = new Map();
       for (const tab of tabs) {
         const url = this._refreshTabCacheFromLiveTab(tab);
-        if (url && !tabsByUrl.has(url.href)) tabsByUrl.set(url.href, tab);
+        // The user can add tabs to the new window before verification ends.
+        // Check only committed addresses of the referenced restoration tabs.
+        if (referenceIds.has(tab.id) && url && !this._hasPendingTabNavigation(tab) && !tabsByUrl.has(url.href)) {
+          tabsByUrl.set(url.href, tab);
+        }
       }
       for (const tab of tabsByUrl.values()) {
         await this.checkForDuplicateAndFocusExisting(tab);

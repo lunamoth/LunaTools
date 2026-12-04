@@ -31,14 +31,16 @@ document.addEventListener('DOMContentLoaded', function() {
         }
     };
 
-    const SESSION_RESTORE_UNRESOLVED_MESSAGE = '전체 복원 후 세션 데이터의 복구를 확인할 수 없습니다. 옵션에서 전체 복원을 다시 완료해주세요.';
-    const LOCAL_RESTORE_UNRESOLVED_MESSAGE = '전체 복원 후 로컬 데이터의 복구를 확인할 수 없습니다. 옵션에서 해당 데이터를 다시 복원해주세요.';
+    const SESSION_RESTORE_UNRESOLVED_MESSAGE = '전체 복원 후 세션 데이터의 상태를 확인해야 합니다. 옵션 페이지에서 복구를 확인해주세요.';
+    const LOCAL_RESTORE_UNRESOLVED_MESSAGE = '전체 복원 후 로컬 데이터의 상태를 확인해야 합니다. 옵션 페이지에서 복구를 확인해주세요.';
     const assertLocalRestoreSettled = async (key) => {
         const pending = await chrome.storage.local.get(LOCAL_RESTORE_PENDING_KEY);
         const value = pending[LOCAL_RESTORE_PENDING_KEY];
-        if (value !== undefined && (!Array.isArray(value) ||
-            value.some(item => !['sessions', 'savedUrlLists', 'multiOpenUrlOptions'].includes(item)) ||
-            value.includes(key))) {
+        const keys = typeof value?.journalId === 'string' && value.journalId.length > 0
+            ? value.keys : value;
+        if (value !== undefined && (!Array.isArray(keys) ||
+            keys.some(item => !['sessions', 'savedUrlLists', 'multiOpenUrlOptions'].includes(item)) ||
+            keys.includes(key))) {
             throw new Error(key === 'sessions' ? SESSION_RESTORE_UNRESOLVED_MESSAGE : LOCAL_RESTORE_UNRESOLVED_MESSAGE);
         }
     };
@@ -3105,57 +3107,48 @@ document.addEventListener('DOMContentLoaded', function() {
 
         const wait = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
-        const getNormalizedTabNavigationUrls = (tab) => [tab?.pendingUrl, tab?.url]
-            .map(url => normalizeUrlForOpening(url || ''))
-            .filter(Boolean);
+        const normalizeBrowserTabUrl = (url) => {
+            return typeof url === 'string' && /^https?:\/\//i.test(url)
+                ? normalizeUrlForOpening(url)
+                : null;
+        };
 
         const hasCommittedTabNavigation = (tab) => !tab?.pendingUrl &&
-            Boolean(normalizeUrlForOpening(tab?.url || ''));
+            Boolean(normalizeBrowserTabUrl(tab?.url));
 
-        async function waitForTabUrlAssignment(tabId, expectedUrl, initialTab = null) {
+        async function waitForTabUrlAssignment(tabId, initialTab = null) {
             const deadline = Date.now() + CONFIG.DELAY_LOADING_NAVIGATION_WAIT_MS;
             let latestTab = initialTab;
-            let observedExpectedUrl = false;
 
-            // A pending URL proves which navigation we started, but it is not
-            // committed history that the browser can safely preserve on discard.
-            // Keep that proof across redirects while waiting for a committed URL.
-            while (true) {
-                observedExpectedUrl = observedExpectedUrl ||
-                    getNormalizedTabNavigationUrls(latestTab).includes(expectedUrl);
-                if (hasCommittedTabNavigation(latestTab) || Date.now() >= deadline) break;
+            // Wait for Chrome to commit a web URL before considering discard.
+            while (!hasCommittedTabNavigation(latestTab) && Date.now() < deadline) {
                 await wait(100);
                 latestTab = await chrome.tabs.get(tabId);
             }
 
-            if (getNormalizedTabNavigationUrls(latestTab).length === 0) {
+            if (!normalizeBrowserTabUrl(latestTab?.pendingUrl || latestTab?.url)) {
                 throw new Error('새 탭에 대상 URL이 할당되지 않았습니다.');
             }
-
-            // On timeout, keep a pending tab loaded. A redirected URL without
-            // observed ownership also stays loaded under the live-state guard.
-            return { tab: latestTab, observedExpectedUrl };
         }
 
         const isUntouchedRunTab = (
             currentTab,
             createdTab,
             expectedUrl,
-            interactionTracker = null,
-            { allowRedirectedUrl = false } = {}
+            interactionTracker = null
         ) => {
             if (!Number.isInteger(createdTab?.id) || currentTab?.id !== createdTab.id) return false;
 
-            const currentUrl = normalizeUrlForOpening(currentTab.pendingUrl || currentTab.url || '');
+            const currentUrl = normalizeBrowserTabUrl(currentTab.pendingUrl || currentTab.url);
+            const committedUrl = currentTab.url;
+            const hasOriginalCommittedUrl = !committedUrl || committedUrl === 'about:blank' ||
+                normalizeBrowserTabUrl(committedUrl) === expectedUrl;
             const createdGroupId = Number.isInteger(createdTab.groupId) ? createdTab.groupId : -1;
             const currentGroupId = Number.isInteger(currentTab.groupId) ? currentTab.groupId : -1;
             const isInSplitView = Number.isInteger(currentTab.splitViewId) && currentTab.splitViewId >= 0;
             const wasAccessedAfterCreation = Number.isFinite(createdTab.lastAccessed) &&
                 Number.isFinite(currentTab.lastAccessed) &&
                 currentTab.lastAccessed > createdTab.lastAccessed;
-            const hasSafeNavigationState = currentUrl === expectedUrl ||
-                (allowRedirectedUrl && Boolean(currentUrl));
-
             // A tab that has been used or repurposed must keep both its contents
             // and its place in the user's layout, even after it becomes inactive.
             return !createdTab.active && !createdTab.highlighted &&
@@ -3166,7 +3159,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 currentTab.index === createdTab.index &&
                 Boolean(currentTab.pinned) === Boolean(createdTab.pinned) &&
                 currentGroupId === createdGroupId && currentGroupId < 0 &&
-                hasSafeNavigationState;
+                currentUrl === expectedUrl && hasOriginalCommittedUrl;
         };
 
         async function createAndDiscardTab(url, targetWindowId, interactionTracker = null) {
@@ -3232,20 +3225,18 @@ document.addEventListener('DOMContentLoaded', function() {
                 // A user move must protect it from cancellation cleanup.
                 interactionTracker?.watchMovement(newTab);
 
-                const assignment = await waitForTabUrlAssignment(tabId, normalizedUrl, newTab);
+                await waitForTabUrlAssignment(tabId, newTab);
 
                 const currentTab = await chrome.tabs.get(tabId);
-                // Recheck commitment immediately before discard: a redirect may
-                // have started since the waiting loop last inspected the tab.
-                const allowRedirectedCleanup = assignment.observedExpectedUrl;
+                // The tabs API cannot distinguish a redirected URL from a new
+                // navigation into this background tab. Keep either one loaded.
                 if (!hasCommittedTabNavigation(currentTab) || !isUntouchedRunTab(
                     currentTab,
                     createdTab,
                     normalizedUrl,
-                    interactionTracker,
-                    { allowRedirectedUrl: allowRedirectedCleanup }
+                    interactionTracker
                 )) {
-                    return { tab: createdTab, allowRedirectedCleanup };
+                    return createdTab;
                 }
 
                 try {
@@ -3260,7 +3251,7 @@ document.addEventListener('DOMContentLoaded', function() {
 
                     // Cancellation must compare against the original creation
                     // snapshot, not a later result that already includes user changes.
-                    return { tab: createdTab, allowRedirectedCleanup };
+                    return createdTab;
                 } catch (discardError) {
                     // A missing tab is not an inactive tab that can be left
                     // loaded. Apply the confirmed-duplicate check below.
@@ -3268,7 +3259,7 @@ document.addEventListener('DOMContentLoaded', function() {
                         throw discardError;
                     }
                     console.warn(`Discard failed for tab ${tabId}. Keeping the inactive tab instead:`, discardError);
-                    return { tab: createdTab, allowRedirectedCleanup };
+                    return createdTab;
                 }
             } catch (error) {
                 const missingTab = /no tab with id|invalid tab id|tab id not found/i
@@ -3277,7 +3268,7 @@ document.addEventListener('DOMContentLoaded', function() {
                     // The requested page is already open. Return only the
                     // original creation ID: cancellation must never remove the
                     // existing survivor, which belongs to the user.
-                    return { tab: createdTab, allowRedirectedCleanup: false };
+                    return createdTab;
                 }
                 console.error(`Error creating delay-loaded tab for ${normalizedUrl}:`, error);
                 // A lookup/assignment error does not prove that the tab is still
@@ -3292,23 +3283,19 @@ document.addEventListener('DOMContentLoaded', function() {
         async function removeCancelledRunTabIfUnchanged(
             createdTab,
             expectedUrl,
-            interactionTracker = null,
-            { allowRedirectedUrl = false } = {}
+            interactionTracker = null
         ) {
             if (!Number.isInteger(createdTab?.id)) return;
 
             try {
                 const currentTab = await chrome.tabs.get(createdTab.id);
-                // Once the user has interacted with the tab, it no longer belongs
-                // exclusively to the cancelled run and must not be removed. For
-                // delay-loaded tabs, a redirect is safe only when the creation phase
-                // already observed the originally requested URL and passed that proof.
+                // Keep tabs the user has interacted with and tabs whose address
+                // changed after this run opened them.
                 if (!isUntouchedRunTab(
                     currentTab,
                     createdTab,
                     expectedUrl,
-                    interactionTracker,
-                    { allowRedirectedUrl }
+                    interactionTracker
                 )) return;
 
                 await chrome.tabs.remove(createdTab.id);
@@ -3369,14 +3356,10 @@ document.addEventListener('DOMContentLoaded', function() {
                 const urlToOpen = normalizeUrlForOpening(url);
                 if (!urlToOpen) throw new Error('지원하지 않는 URL 형식입니다.');
                 let createdTab;
-                let allowRedirectedCleanup = false;
-
                 if (UI.delayLoadingCheckbox && UI.delayLoadingCheckbox.checked) {
-                    const creationResult = await createAndDiscardTab(
+                    createdTab = await createAndDiscardTab(
                         urlToOpen, state.targetWindowId, tabInteractionTracker
                     );
-                    createdTab = creationResult.tab;
-                    allowRedirectedCleanup = creationResult.allowRedirectedCleanup === true;
                 } else {
                     createdTab = await chrome.tabs.create({
                         windowId: state.targetWindowId,
@@ -3390,8 +3373,7 @@ document.addEventListener('DOMContentLoaded', function() {
                     await removeCancelledRunTabIfUnchanged(
                         createdTab,
                         urlToOpen,
-                        tabInteractionTracker,
-                        { allowRedirectedUrl: allowRedirectedCleanup }
+                        tabInteractionTracker
                     );
                     return;
                 }
@@ -4363,6 +4345,19 @@ document.addEventListener('DOMContentLoaded', function() {
       const isRestorePlaceholder = (tab) =>
         (tab?.pendingUrl || tab?.url) === CONSTANTS.RESTORE.PLACEHOLDER_URL &&
         (!tab.url || tab.url === CONSTANTS.RESTORE.PLACEHOLDER_URL);
+
+      const hasRestoreOwnedNavigation = (tab, restoreTab) => {
+        if (!restoreTab.navigationApplied) return isRestorePlaceholder(tab);
+
+        const { committedUrl, pendingUrl, hasPendingUrl } = getSessionTabNavigationState(tab);
+        if (!hasPendingUrl) return committedUrl === restoreTab.expectedUrl;
+        // Only the requested navigation from our placeholder is known to
+        // belong to the restore. A different destination may be a redirect or
+        // a separate navigation, so keep that tab during failure cleanup.
+        return pendingUrl === restoreTab.expectedUrl &&
+          (!tab.url || tab.url === CONSTANTS.RESTORE.PLACEHOLDER_URL ||
+            committedUrl === restoreTab.expectedUrl);
+      };
 
       const getSessionTabGroupId = (tab) => Number.isInteger(tab?.groupId) ? tab.groupId : -1;
       const getSessionTabGroupShared = (tab) =>
@@ -5420,8 +5415,6 @@ document.addEventListener('DOMContentLoaded', function() {
 
           // 창 전체를 닫으면 복원 도중 사용자가 그 창에 추가하거나 이동한 탭까지
           // 함께 사라질 수 있습니다. 이번 복원에서 만든 탭만, 사용 흔적과 구조가 그대로일 때만 정리합니다.
-          // Before we have assigned the saved URL, any other destination belongs
-          // to a different navigation. After assignment, ordinary redirects are expected.
           const processedRollbackTabIds = new Set();
           while (true) {
             // onReplaced can fire while an awaited rollback API call is pending.
@@ -5466,7 +5459,7 @@ document.addEventListener('DOMContentLoaded', function() {
                   restoreTab.interactedBeforeReplacement === true ||
                   tabInteractionTracker.hasInteracted(ownedTabId);
 
-                if ((!restoreTab.navigationApplied && !isRestorePlaceholder(liveTab)) ||
+                if (!hasRestoreOwnedNavigation(liveTab, restoreTab) ||
                     !isStillInRestoreWindow ||
                     isSelectedInFocusedWindow ||
                     hasUserInteraction ||
@@ -5487,7 +5480,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 // while waiting cannot be erased by this rollback.
                 const finalLiveTab = await chrome.tabs.get(ownedTabId);
                 const finalStateIsSafe =
-                  (restoreTab.navigationApplied || isRestorePlaceholder(finalLiveTab)) &&
+                  hasRestoreOwnedNavigation(finalLiveTab, restoreTab) &&
                   finalLiveTab.windowId === restoreTab.windowId &&
                   Boolean(finalLiveTab.pinned) === restoreTab.expectedPinned &&
                   getSessionTabGroupId(finalLiveTab) === expectedGroupId &&

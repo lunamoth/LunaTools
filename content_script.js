@@ -254,10 +254,7 @@ async function lunaToolsWriteTextToClipboard(text) {
         hostname,
         protocol: hasHttpScheme ? parsed.protocol : '',
         port: getExplicitRulePort(entry, hasHttpScheme),
-        // 차단 설정은 URL에 포함된 키워드도 허용합니다. URL 파서로
-        // 호스트 대소문자·국제화 도메인·기본 포트를 정규화한 문자열을
-        // 따로 보존해 경로·쿼리·해시의 나머지 글자도 매칭할 수 있게 합니다.
-        literalMatchText: hasHttpScheme ? parsed.href : parsed.href.replace(/^https:\/\//i, ''),
+        literalPathQueryHash: parsed.pathname + parsed.search + parsed.hash,
         pathname,
         search: allowPath ? parsed.search : '',
         hash: allowPath && parsed.hash ? parsed.hash.replace(/\/+$/, '') : ''
@@ -345,12 +342,13 @@ async function lunaToolsWriteTextToClipboard(text) {
       return false;
     }
 
-    // 설정 화면의 URL 키워드가 실제 주소에 연속해서 들어 있으면
+    // 호스트·스킴·포트를 확인한 뒤 탐색 경로에서 연속된 접두사를 비교합니다.
     // /board-view, ?v=abcdef, #part1처럼 뒤에 글자가 더 있어도 차단합니다.
     // 위의 호스트·스킴·포트 검사는 먼저 통과해야 하므로 다른 도메인을
     // 단순 부분 문자열만으로 차단하지 않습니다. 그 밖의 경우 기존의
     // 경로 경계·쿼리 순서 무관 매칭을 그대로 사용합니다.
-    if (structuredRule.literalMatchText && normalizeUrlEscapes(currentUrl.href).includes(normalizeUrlEscapes(structuredRule.literalMatchText))) {
+    const currentPathQueryHash = currentUrl.pathname + currentUrl.search + currentUrl.hash;
+    if (normalizeUrlEscapes(currentPathQueryHash).startsWith(normalizeUrlEscapes(structuredRule.literalPathQueryHash))) {
       return true;
     }
 
@@ -2002,6 +2000,11 @@ async function lunaToolsWriteTextToClipboard(text) {
     // Treat whitespace runs as one unit to avoid backtracking through a long gap.
     const DATE_CLOCK_SEPARATOR = String.raw`(?:\.(?=\s|$))?\s*(?!\s)(?:,\s*(?!\s))?(?:${WEEKDAY_SOURCE}\s*(?!\s)(?:,\s*(?!\s))?)?`;
     const ZONE_ABBREVIATIONS = [...Object.keys(Config.TIMEZONE_FIXED_OFFSETS), ...Object.keys(Config.TIMEZONE_LOOKUP)].join('|');
+    const TIME_RANGE_SEPARATOR = /^[^\S\r\n\u2028\u2029]*[-\u2212\uFE63\uFF0D\u2010-\u2015~～][^\S\r\n\u2028\u2029]*/u;
+    // A dash joined to a time zone must either begin a complete time range
+    // or be consumed as part of a numeric UTC/GMT offset.
+    const IMMEDIATE_TIME_RANGE_SEPARATOR_SOURCE = String.raw`(?:[\u2010-\u2015~～]|[-\u2212\uFE63\uFF0D](?=[^\S\r\n\u2028\u2029]))`;
+    const IMMEDIATE_TIME_RANGE_SEPARATOR = new RegExp('^' + IMMEDIATE_TIME_RANGE_SEPARATOR_SOURCE, 'u');
     const CLOCK_WITH_ZONE_SOURCE =
         '(?:at\\s+)?' +
         '(?:(오전|오후)\\s*)?' +
@@ -2012,7 +2015,9 @@ async function lunaToolsWriteTextToClipboard(text) {
         '(?:\\s+Time)?' +
         // Do not truncate unsupported fractional offsets such as UTC+9.5
         // or GMT+5,5 to whole hours. Sentence punctuation stays valid.
-        '(?![\\p{L}\\p{M}\\p{N}\\p{Pc}\\/×xX+\\-\\u2212\\uFE63\\uFF0D\\u2010-\\u2015~～]|:\\d|[.,]+\\d)';
+        '(?:(?![\\p{L}\\p{M}\\p{N}\\p{Pc}\\/×xX+\\-\\u2212\\uFE63\\uFF0D\\u2010-\\u2015~～]|:\\d|[.,]+\\d)' +
+        '|(?=' + IMMEDIATE_TIME_RANGE_SEPARATOR_SOURCE + '))';
+    const TIME_EXPRESSION_SOURCE = `(?:(?:${CALENDAR_DATE_SOURCE})${DATE_CLOCK_SEPARATOR})?${CLOCK_WITH_ZONE_SOURCE}`;
 
     const REGEXES = {
         KOREAN_NUMERALS_REGEX_G: new RegExp(Object.keys(Config.KOREAN_NUMERALS_MAP).join('|'), 'gu'),
@@ -2024,8 +2029,9 @@ async function lunaToolsWriteTextToClipboard(text) {
         PURE_NUMBER_REGEX: new RegExp(`^(?:${NUMERIC_TOKEN_PATTERN_SOURCE})$`, 'iu'),
         TIME_EXTRACTION_PATTERN: new RegExp(
             NUMERIC_TOKEN_START_BOUNDARY_SOURCE + String.raw`(?!\s)(?<![\p{L}\p{M}\p{N}\p{Pc}])(?<!\d:)` +
-            `(?:(?:${CALENDAR_DATE_SOURCE})${DATE_CLOCK_SEPARATOR})?${CLOCK_WITH_ZONE_SOURCE}`, 'giu'
+            TIME_EXPRESSION_SOURCE, 'giu'
         ),
+        NEXT_RANGE_CLOCK: new RegExp(TIME_EXPRESSION_SOURCE, 'iyu'),
         DATE_AFTER_CLOCK: new RegExp(`^${POST_CLOCK_SEPARATOR}${POST_CLOCK_CALENDAR}`, 'iu'),
         WRAPPED_DATE_AFTER_CLOCK: new RegExp(
             String.raw`^(?:${POST_CLOCK_SEPARATOR})?\([\t\p{Zs}]*${POST_CLOCK_CALENDAR}[\t\p{Zs}]*\)`, 'iu'
@@ -2490,16 +2496,18 @@ async function lunaToolsWriteTextToClipboard(text) {
 
         parse: function(inputText) {
             const results = [];
-            let match;
             let rangeContext = null;
             REGEXES.TIME_EXTRACTION_PATTERN.lastIndex = 0;
 
-            while ((match = REGEXES.TIME_EXTRACTION_PATTERN.exec(inputText)) !== null) {
+            while (true) {
+                const previousRange = rangeContext;
+                const match = previousRange?.clock || REGEXES.TIME_EXTRACTION_PATTERN.exec(inputText);
+                if (!match) break;
+                REGEXES.TIME_EXTRACTION_PATTERN.lastIndex = match.index + match[0].length;
+                rangeContext = null;
                 let originalMatch = match[0];
                 let dateParts = match.slice(1, -6);
                 let [koreanAmPmStr, hourStr, minuteStr, secondStr, ampmStr, tzStr] = match.slice(-6);
-                const previousRange = rangeContext?.index === match.index ? rangeContext : null;
-                rangeContext = null;
                 if (!dateParts.some(Boolean)) {
                     const tail = inputText.slice(REGEXES.TIME_EXTRACTION_PATTERN.lastIndex);
                     const trailingDate = this._readDateAfterClock(tail);
@@ -2512,20 +2520,19 @@ async function lunaToolsWriteTextToClipboard(text) {
                 // A numeric operand is not a standalone clock time (10^3 UTC).
                 const leftContext = inputText.slice(0, match.index);
                 const rightContext = inputText.slice(REGEXES.TIME_EXTRACTION_PATTERN.lastIndex);
-                const rangeSeparator = /^[^\S\r\n]*[-\u2212\uFE63\uFF0D\u2010-\u2015~～][^\S\r\n]+/u.exec(rightContext);
+                const rangeSeparator = TIME_RANGE_SEPARATOR.exec(rightContext);
                 // A dash between two complete timezone-qualified clocks is a
                 // time range, not multiplication/subtraction of bare numbers.
                 // Require a complete second match immediately after it; an
                 // incomplete expression such as "10:00 UTC - 3" stays rejected.
                 let nextRangeClock = null;
                 if (rangeSeparator) {
-                    const nextClockRegex = new RegExp(REGEXES.TIME_EXTRACTION_PATTERN.source,
-                        REGEXES.TIME_EXTRACTION_PATTERN.flags.replace('g', '') + 'y');
-                    nextClockRegex.lastIndex = REGEXES.TIME_EXTRACTION_PATTERN.lastIndex + rangeSeparator[0].length;
-                    nextRangeClock = nextClockRegex.exec(inputText);
+                    REGEXES.NEXT_RANGE_CLOCK.lastIndex = REGEXES.TIME_EXTRACTION_PATTERN.lastIndex + rangeSeparator[0].length;
+                    nextRangeClock = REGEXES.NEXT_RANGE_CLOCK.exec(inputText);
                 }
                 if ((!previousRange && COMPOUND_NUMERIC_LEFT_CONTEXT_REGEX.test(leftContext)) ||
-                    (COMPOUND_NUMERIC_RIGHT_CONTEXT_REGEX.test(rightContext) && !nextRangeClock)) {
+                    (!nextRangeClock && (IMMEDIATE_TIME_RANGE_SEPARATOR.test(rightContext) ||
+                        COMPOUND_NUMERIC_RIGHT_CONTEXT_REGEX.test(rightContext)))) {
                     continue;
                 }
                 const [
@@ -2753,7 +2760,7 @@ async function lunaToolsWriteTextToClipboard(text) {
                 if (resolvedOffsets.length === 0) continue;
                 if (nextRangeClock) {
                     rangeContext = {
-                        index: nextRangeClock.index,
+                        clock: nextRangeClock,
                         zone: sourceZone,
                         ...rangeSourceDate, sourceClockSeconds, hasExplicitDate
                     };

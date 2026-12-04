@@ -36,21 +36,28 @@ document.addEventListener('DOMContentLoaded', () => {
     const LOCAL_DATA_STORAGE_LOCK = 'lunatools-local-data-storage';
     const SESSION_RESTORE_PENDING_KEY = 'lunatools-session-restore-pending'; // legacy session marker
     const LOCAL_RESTORE_PENDING_KEY = 'lunatools-local-restore-pending';
+    const isRestoreJournalMarker = (value) => Boolean(value) && !Array.isArray(value) &&
+        typeof value.journalId === 'string' && value.journalId.length > 0;
 
     const readPendingLocalRestoreKeys = async () => {
         const stored = await chrome.storage.local.get(LOCAL_RESTORE_PENDING_KEY);
         const value = stored[LOCAL_RESTORE_PENDING_KEY];
         // An unexpected marker is not evidence of a completed transaction.
-        let keys = value === undefined ? [] : Array.isArray(value) &&
-            value.every(key => LOCAL_KEYS.includes(key)) ? value : LOCAL_KEYS;
+        const recordedKeys = isRestoreJournalMarker(value) ? value.keys : value;
+        let keys = value === undefined ? [] : Array.isArray(recordedKeys) &&
+            recordedKeys.every(key => LOCAL_KEYS.includes(key)) ? recordedKeys : LOCAL_KEYS;
         const legacy = await chrome.storage.session.get(SESSION_RESTORE_PENDING_KEY);
         if (legacy[SESSION_RESTORE_PENDING_KEY]) keys = [...keys, STORAGE_KEYS.SESSIONS];
         return [...new Set(keys)];
     };
 
-    const writePendingLocalRestoreKeys = async (keys) => {
-        if (keys.length) await chrome.storage.local.set({ [LOCAL_RESTORE_PENDING_KEY]: keys });
-        else await chrome.storage.local.remove(LOCAL_RESTORE_PENDING_KEY);
+    const writePendingLocalRestoreKeys = async (keys, journalId = null) => {
+        if (keys.length) {
+            const marker = journalId ? { keys, journalId } : keys;
+            await chrome.storage.local.set({ [LOCAL_RESTORE_PENDING_KEY]: marker });
+        } else {
+            await chrome.storage.local.remove(LOCAL_RESTORE_PENDING_KEY);
+        }
     };
 
     const runWithLocalDataStorageLock = async (operation, { requireLock = false } = {}) => {
@@ -236,6 +243,9 @@ document.addEventListener('DOMContentLoaded', () => {
         if (saveButton) saveButton.disabled = disabled || !loadedSiteSettings;
         if (backupButton) backupButton.disabled = disabled;
         if (restoreButton) restoreButton.disabled = disabled;
+        if (!loadedSiteSettings || !disabled) {
+            for (const key of SYNC_KEYS) siteFields[key].disabled = disabled;
+        }
     };
 
     const beginDataOperation = () => {
@@ -679,12 +689,28 @@ document.addEventListener('DOMContentLoaded', () => {
         };
     };
 
+    const getEmptyStorageValue = (key) =>
+        SYNC_KEYS.includes(key) || key === STORAGE_KEYS.SESSIONS ? [] : {};
+
+    const sameStorageValue = (first, second) => {
+        if (first === second) return true;
+        if (!first || !second || typeof first !== 'object' || typeof second !== 'object' ||
+            Array.isArray(first) !== Array.isArray(second)) return false;
+        if (Array.isArray(first)) {
+            return first.length === second.length && first.every((value, index) =>
+                sameStorageValue(value, second[index]));
+        }
+        const keys = Object.keys(first);
+        return keys.length === Object.keys(second).length && keys.every(key =>
+            hasOwn(second, key) && sameStorageValue(first[key], second[key]));
+    };
+
     const replaceKnownStorageKeys = async (storageArea, knownKeys, desiredData, previousData) => {
         const changes = {};
         const removals = [];
         for (const key of knownKeys) {
             if (hasOwn(desiredData, key)) {
-                if (JSON.stringify(desiredData[key]) !== JSON.stringify(previousData[key])) {
+                if (!sameStorageValue(desiredData[key], previousData[key])) {
                     changes[key] = desiredData[key];
                 }
             } else if (hasOwn(previousData, key)) {
@@ -700,25 +726,15 @@ document.addEventListener('DOMContentLoaded', () => {
         // Commit replacements and resets in one write. If the write is rejected,
         // earlier sessions and settings are still intact, even at the quota limit.
         for (const key of removals) {
-            changes[key] = SYNC_KEYS.includes(key) || key === STORAGE_KEYS.SESSIONS ? [] : {};
+            changes[key] = getEmptyStorageValue(key);
         }
         await storageArea.set(changes);
-        let preservedSyncUpdate = false;
-        let retainedDefaults = false;
-        if (removals.length) {
+        // A second sync write could delete a list that another device just set.
+        // The empty values are already the settings defaults.
+        let retainedDefaults = storageArea === chrome.storage.sync && removals.length > 0;
+        if (storageArea !== chrome.storage.sync && removals.length) {
             try {
-                let keysToRemove = removals;
-                if (storageArea === chrome.storage.sync) {
-                    // Device sync can replace a just-written default before cleanup.
-                    const latest = await storageArea.get(removals);
-                    keysToRemove = removals.filter(key => {
-                        if (!hasOwn(latest, key)) return false;
-                        if (Array.isArray(latest[key]) && latest[key].length === 0) return true;
-                        preservedSyncUpdate = true;
-                        return false;
-                    });
-                }
-                if (keysToRemove.length) await storageArea.remove(keysToRemove);
+                await storageArea.remove(removals);
             } catch (error) {
                 // All consumers treat these empty lists/maps as the missing-key
                 // default. The requested data is already in place.
@@ -726,7 +742,72 @@ document.addEventListener('DOMContentLoaded', () => {
                 retainedDefaults = true;
             }
         }
-        return { changed: true, retainedDefaults, preservedSyncUpdate };
+        return { changed: true, retainedDefaults };
+    };
+
+    // chrome.storage.local and .sync cannot share a transaction. Keep one
+    // recoverable copy outside their quotas until both writes have settled.
+    const accessRestoreJournal = async (record) => {
+        const database = await new Promise((resolve, reject) => {
+            const request = indexedDB.open('lunatools-backup-restore', 1);
+            request.onupgradeneeded = () => request.result.createObjectStore('journal');
+            request.onsuccess = () => resolve(request.result);
+            request.onerror = () => reject(request.error);
+        });
+        try {
+            return await new Promise((resolve, reject) => {
+                const reading = record === undefined;
+                const transaction = reading ? database.transaction('journal') :
+                    database.transaction('journal', 'readwrite', { durability: 'strict' });
+                const journal = transaction.objectStore('journal');
+                const request = reading ? journal.get('active') :
+                    record === null ? journal.delete('active') : journal.put(record, 'active');
+                transaction.oncomplete = () => resolve(request.result);
+                transaction.onabort = () => reject(transaction.error ||
+                    new Error('복원 기록을 저장하거나 읽지 못했습니다.'));
+            });
+        } finally {
+            database.close();
+        }
+    };
+
+    const finishRestoreJournal = async (pendingKeys) => {
+        await writePendingLocalRestoreKeys(pendingKeys);
+        try {
+            await accessRestoreJournal(null);
+        } catch (error) {
+            // Without a pending marker an old journal cannot be replayed.
+            console.warn('LunaTools: 완료한 복원 기록을 정리하지 못했습니다.', error);
+        }
+    };
+
+    const recoverInterruptedRestore = async () => {
+        const stored = await chrome.storage.local.get(LOCAL_RESTORE_PENDING_KEY);
+        const marker = stored[LOCAL_RESTORE_PENDING_KEY];
+        if (!isRestoreJournalMarker(marker)) return null;
+        const journal = await accessRestoreJournal();
+        if (journal?.id !== marker.journalId) {
+            throw new Error('중단된 복원의 이전 데이터 기록을 확인하지 못했습니다.');
+        }
+
+        const { localKeys, syncKeys, desiredLocal, desiredSync, previousLocal, previouslyPending } = journal;
+        const currentLocal = await chrome.storage.local.get(localKeys);
+        const currentSync = await chrome.storage.sync.get(syncKeys);
+        const matchesRestoredValues = (keys, current, desired) => keys.every(key => {
+            const defaultValue = getEmptyStorageValue(key);
+            return sameStorageValue(hasOwn(current, key) ? current[key] : defaultValue,
+                hasOwn(desired, key) ? desired[key] : defaultValue);
+        });
+        const committed = matchesRestoredValues(localKeys, currentLocal, desiredLocal) &&
+            matchesRestoredValues(syncKeys, currentSync, desiredSync);
+        if (!committed) {
+            await replaceKnownStorageKeys(chrome.storage.local, localKeys, previousLocal, currentLocal);
+        } else if (localKeys.includes(STORAGE_KEYS.SESSIONS)) {
+            await chrome.storage.session.remove(SESSION_RESTORE_PENDING_KEY);
+        }
+        await finishRestoreJournal(committed
+            ? previouslyPending.filter(key => !localKeys.includes(key)) : previouslyPending);
+        return committed ? 'committed' : 'rolled-back';
     };
 
     // --- Actions ---
@@ -737,15 +818,19 @@ document.addEventListener('DOMContentLoaded', () => {
         // Keep the raw draft so an edit made during an asynchronous write stays visible.
         const draft = Object.fromEntries(SYNC_KEYS.map(key => [key, siteFields[key].value]));
         const formValues = Object.fromEntries(SYNC_KEYS.map(key => [key, getValuesFromTextarea(siteFields[key])]));
+        const baselineAtSave = loadedSiteSettings;
+        const requestedValues = Object.fromEntries(SYNC_KEYS.map(key => [
+            key, key === STORAGE_KEYS.BLOCKED ? formValues[key] : formValues[key].map(s => s.toLowerCase())
+        ]));
         try {
             const saved = await runWithLocalDataStorageLock(async () => {
                 const stored = await chrome.storage.sync.get(SYNC_KEYS);
                 const current = Object.fromEntries(SYNC_KEYS.map(key => [key, normalizeStringArray(stored[key])]));
                 const changes = {};
                 for (const key of SYNC_KEYS) {
-                    const baseline = JSON.stringify(loadedSiteSettings[key]);
+                    const baseline = JSON.stringify(baselineAtSave[key]);
                     if (JSON.stringify(formValues[key]) === baseline) continue;
-                    const requested = key === STORAGE_KEYS.BLOCKED ? formValues[key] : formValues[key].map(s => s.toLowerCase());
+                    const requested = requestedValues[key];
                     const latest = JSON.stringify(current[key]);
                     if (latest === JSON.stringify(requested)) continue;
                     if (latest !== baseline) {
@@ -756,9 +841,17 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (Object.keys(changes).length) await chrome.storage.sync.set(changes);
                 return { ...current, ...changes };
             });
-            loadedSiteSettings = saved;
+            loadedSiteSettings = { ...baselineAtSave };
             for (const key of SYNC_KEYS) {
-                if (siteFields[key].value === draft[key]) siteFields[key].value = saved[key].join('\n');
+                if (siteFields[key].value === draft[key]) {
+                    siteFields[key].value = saved[key].join('\n');
+                    loadedSiteSettings[key] = saved[key];
+                } else if (sameStorageValue(requestedValues[key], saved[key])) {
+                    // Later edits build on the values visible at the time of
+                    // the edit. A sync change the editor never showed remains
+                    // a conflict on the next Save.
+                    loadedSiteSettings[key] = saved[key];
+                }
             }
             showStatus('설정이 저장되었습니다.');
         } catch (error) {
@@ -898,10 +991,13 @@ document.addEventListener('DOMContentLoaded', () => {
 
                 // Confirm against a coherent snapshot. A session saved while
                 // this dialog is open must not be silently replaced afterward.
-                const confirmedSnapshot = await runWithLocalDataStorageLock(async () => ({
-                    sync: await chrome.storage.sync.get(SYNC_KEYS),
-                    local: await chrome.storage.local.get(LOCAL_KEYS)
-                }), { requireLock: true });
+                const confirmedSnapshot = await runWithLocalDataStorageLock(async () => {
+                    await recoverInterruptedRestore();
+                    return {
+                        sync: await chrome.storage.sync.get(SYNC_KEYS),
+                        local: await chrome.storage.local.get(LOCAL_KEYS)
+                    };
+                }, { requireLock: true });
 
                 if (!confirm('경고: 현재 LunaTools 설정과 데이터(URL 목록, 세션 포함)가 백업 파일의 내용으로 대체됩니다. 계속하시겠습니까?')) {
                     if (restoreFileInput) restoreFileInput.value = ''; // Reset file input
@@ -909,23 +1005,31 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
 
                 const restoreResult = await runWithLocalDataStorageLock(async () => {
+                    await recoverInterruptedRestore();
                     const syncSnapshot = await chrome.storage.sync.get(SYNC_KEYS);
                     const localSnapshot = await chrome.storage.local.get(LOCAL_KEYS);
 
-                    if (JSON.stringify(syncSnapshot) !== JSON.stringify(confirmedSnapshot.sync) ||
-                        JSON.stringify(localSnapshot) !== JSON.stringify(confirmedSnapshot.local)) {
+                    if (!sameStorageValue(syncSnapshot, confirmedSnapshot.sync) ||
+                        !sameStorageValue(localSnapshot, confirmedSnapshot.local)) {
                         throw new Error('확인하는 동안 설정 또는 데이터가 변경되어 복원을 중단했습니다. 현재 상태를 확인한 뒤 다시 시도해주세요.');
                     }
 
                     // Commit sync last. A sync rate/size rejection cannot leave
                     // changed remote settings that would need another quota-limited write.
                     const localKeys = backupData.localKeysToReplace;
+                    const syncKeys = backupData.syncKeysToReplace;
                     const previouslyPending = await readPendingLocalRestoreKeys();
                     if (localKeys.length) {
-                        // Persist the marker before changing any local data. It also
-                        // survives closing the options page, a browser restart and
-                        // a failed rollback, unlike chrome.storage.session.
-                        await writePendingLocalRestoreKeys([...new Set([...previouslyPending, ...localKeys])]);
+                        const journalId = crypto.randomUUID();
+                        await accessRestoreJournal({
+                            id: journalId, localKeys, syncKeys, previouslyPending,
+                            previousLocal: Object.fromEntries(localKeys
+                                .filter(key => hasOwn(localSnapshot, key)).map(key => [key, localSnapshot[key]])),
+                            desiredLocal: backupData.local, desiredSync: backupData.sync
+                        });
+                        await writePendingLocalRestoreKeys(
+                            [...new Set([...previouslyPending, ...localKeys])], journalId
+                        );
                     }
                     let localResult;
                     let committed = false;
@@ -933,11 +1037,10 @@ document.addEventListener('DOMContentLoaded', () => {
                         localResult = await replaceKnownStorageKeys(
                             chrome.storage.local, localKeys, backupData.local, localSnapshot
                         );
-                        const syncKeys = backupData.syncKeysToReplace;
-                        if (localResult.changed && syncKeys.length) {
-                            // Device sync can update these keys while local data is being written.
+                        if (syncKeys.length) {
+                            // Device sync can update these keys while the journal and local data are being written.
                             const latestSync = await chrome.storage.sync.get(syncKeys);
-                            if (syncKeys.some(key => JSON.stringify(latestSync[key]) !== JSON.stringify(syncSnapshot[key]))) {
+                            if (syncKeys.some(key => !sameStorageValue(latestSync[key], syncSnapshot[key]))) {
                                 throw new Error('로컬 데이터를 복원하는 동안 동기화 설정이 변경되었습니다. 현재 상태를 확인한 뒤 다시 시도해주세요.');
                             }
                         }
@@ -946,18 +1049,17 @@ document.addEventListener('DOMContentLoaded', () => {
                         );
                         committed = true;
                         return {
-                            retainedDefaults: localResult.retainedDefaults || syncResult.retainedDefaults,
-                            preservedSyncUpdate: syncResult.preservedSyncUpdate
+                            retainedDefaults: localResult.retainedDefaults || syncResult.retainedDefaults
                         };
                     } catch (restoreWriteError) {
                         if (localResult?.changed) {
                             rollbackAttempted = true;
                             try {
                                 const localAfterWrite = await chrome.storage.local.get(localKeys);
-                                const result = await replaceKnownStorageKeys(
+                                await replaceKnownStorageKeys(
                                     chrome.storage.local, localKeys, localSnapshot, localAfterWrite
                                 );
-                                rollbackSucceeded = !result.retainedDefaults;
+                                rollbackSucceeded = true;
                             } catch (rollbackError) {
                                 console.error('LunaTools: 복원 전 로컬 데이터 복구 실패', rollbackError);
                             }
@@ -972,16 +1074,15 @@ document.addEventListener('DOMContentLoaded', () => {
                                 if (localKeys.includes(STORAGE_KEYS.SESSIONS)) {
                                     await chrome.storage.session.remove(SESSION_RESTORE_PENDING_KEY);
                                 }
-                                await writePendingLocalRestoreKeys(previouslyPending.filter(key => !localKeys.includes(key)));
+                                await finishRestoreJournal(previouslyPending.filter(key => !localKeys.includes(key)));
                             } else if (!localResult?.changed || rollbackSucceeded) {
-                                await writePendingLocalRestoreKeys(previouslyPending);
+                                await finishRestoreJournal(previouslyPending);
                             }
                         }
                     }
                 }, { requireLock: true });
 
                 const messages = ['데이터를 복원했습니다.'];
-                if (restoreResult.preservedSyncUpdate) messages.push('복원 중 새로 동기화된 사이트 목록을 유지했습니다.');
                 if (restoreResult.retainedDefaults) messages.push('일부 빈 항목은 기본값으로 저장되었습니다.');
                 messages.push('페이지가 새로고침됩니다.');
                 showStatus(messages.join(' '));
@@ -1016,6 +1117,23 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     };
 
+    const recoverAndLoadOptions = async () => {
+        setDataControlsDisabled(true);
+        try {
+            const stored = await chrome.storage.local.get(LOCAL_RESTORE_PENDING_KEY);
+            if (isRestoreJournalMarker(stored[LOCAL_RESTORE_PENDING_KEY])) {
+                const recovered = await runWithLocalDataStorageLock(
+                    recoverInterruptedRestore, { requireLock: true }
+                );
+                if (recovered === 'committed') showStatus('중단된 복원 절차를 확인했습니다. 복원된 데이터를 사용할 수 있습니다.');
+                if (recovered === 'rolled-back') showStatus('중단된 복원 이전의 로컬 데이터를 복구했습니다.');
+            }
+        } catch (error) {
+            showStatus(`중단된 복원 확인 실패: ${error.message}`, true);
+        }
+        restoreOptions();
+    };
+
     const init = () => {
         if (saveButton) {
             saveButton.addEventListener('click', saveOptions);
@@ -1032,7 +1150,7 @@ document.addEventListener('DOMContentLoaded', () => {
             restoreFileInput.addEventListener('change', handleRestoreFileSelect);
         }
 
-        restoreOptions();
+        void recoverAndLoadOptions();
         initializeDynamicHighlight();
         initializeTabs();
     };

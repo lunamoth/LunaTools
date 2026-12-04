@@ -8,6 +8,7 @@
     const CONFIG = {
         VOLUME_MULTIPLIER: 3.0,
         ACTIVATION_KEY: 'v',
+        CONTEXT_RESUME_TIMEOUT_MS: 2000,
         DEBOUNCE_DELAY: 200,
         MAX_PENDING_NODE_COUNT: 500,
         MAX_SCAN_SLICE_MS: 8,
@@ -201,6 +202,7 @@
 
     class AudioProcessor {
         #audioContext = null;
+        #resumeAttempt = null;
         #sourceNodeMap = new WeakMap();
         #trackedMediaRefs = new Set();
         #volumeUpdateGeneration = 0;
@@ -237,10 +239,20 @@
             const context = await this.#getOrCreateAudioContext();
             if (!context) return null;
 
-            if (context.state === 'suspended') {
-                try {
-                    await context.resume();
-                } catch {}
+            if (context.state === 'suspended' || context.state === 'interrupted') {
+                if (!this.#resumeAttempt) {
+                    let timeoutId;
+                    this.#resumeAttempt = Promise.race([
+                        Promise.resolve().then(() => context.resume()).catch(() => {}),
+                        new Promise(resolve => {
+                            timeoutId = setTimeout(resolve, CONFIG.CONTEXT_RESUME_TIMEOUT_MS);
+                        })
+                    ]).finally(() => {
+                        clearTimeout(timeoutId);
+                        this.#resumeAttempt = null;
+                    });
+                }
+                await this.#resumeAttempt;
             }
             return context.state === 'running' ? context : null;
         }
@@ -266,8 +278,11 @@
             const generation = this.#volumeUpdateGeneration;
             this.#pruneDeadMediaRefs();
 
-            const context = await this.ensureContextIsRunning();
-            if (!context || generation !== this.#volumeUpdateGeneration) return false;
+            // Unity gain can be scheduled even while the context is suspended.
+            // OFF should take effect on resume without first having to resume it.
+            const context = isActivated ? await this.ensureContextIsRunning() : this.#audioContext;
+            if (generation !== this.#volumeUpdateGeneration) return false;
+            if (!context || context.state === 'closed') return !isActivated;
             const volume = this.#targetVolume;
             // OFF must restore all routed media immediately, including media
             // later in a huge document. It must not depend on a cancellable scan.
@@ -818,17 +833,20 @@
                 // though #isActivated is still false. Always apply the latest
                 // request once more after cancellation, including OFF -> OFF.
                 while (true) {
-                    const context = await this.#audioProcessor.ensureContextIsRunning();
-                    if (!context) {
-                        this.#requestedActivation = this.#isActivated;
-                        return;
-                    }
-
                     const targetActivation = this.#requestedActivation;
                     // 최초 활성화에서 관찰을 시작하고, OFF 동안 새로 생긴
                     // ShadowRoot는 다음 ON 전환 때 한 번만 다시 발견합니다.
                     // OFF 상태의 매 DOM 삽입마다 대형 하위 트리를 순회하지 않습니다.
                     if (targetActivation) {
+                        const context = await this.#audioProcessor.ensureContextIsRunning();
+                        if (targetActivation !== this.#requestedActivation) continue;
+                        if (!context) {
+                            this.#requestedActivation = this.#isActivated;
+                            this.#audioProcessor.setDesiredActivation(
+                                this.#isActivated, CONFIG.VOLUME_MULTIPLIER
+                            );
+                            return;
+                        }
                         if (!this.#domObserver) {
                             this.#setupDOMObserver();
                         }

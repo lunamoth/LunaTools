@@ -806,10 +806,15 @@
                 this.#abortDelayedOpen();
                 const controller = new AbortController();
                 this.#activeDelayedOpenController = controller;
+                const sourceHref = window.location.href;
+                const sourceBody = document.body;
 
                 try {
                     for (let index = 0; index < urls.length; index += 1) {
-                        if (controller.signal.aborted) break;
+                        // SPA navigation can replace the source page without
+                        // firing pagehide, blur, or visibilitychange.
+                        if (controller.signal.aborted || window.location.href !== sourceHref ||
+                            document.body !== sourceBody || !this.#isDocumentActive()) break;
                         this.#sendOpenTabsMessage([urls[index]]);
 
                         if (index < urls.length - 1) {
