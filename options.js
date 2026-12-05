@@ -35,29 +35,23 @@ document.addEventListener('DOMContentLoaded', () => {
     const LOCAL_KEYS = [STORAGE_KEYS.MULTI_URL_OPTIONS, STORAGE_KEYS.SAVED_URL_LISTS, STORAGE_KEYS.SESSIONS];
     const LOCAL_DATA_STORAGE_LOCK = 'lunatools-local-data-storage';
     const SESSION_RESTORE_PENDING_KEY = 'lunatools-session-restore-pending'; // legacy session marker
-    const LOCAL_RESTORE_PENDING_KEY = 'lunatools-local-restore-pending';
+    const LOCAL_RESTORE_PENDING_KEY = 'lunatools-local-restore-pending'; // legacy local marker
+    const LOCAL_RESTORE_SETTLED_MESSAGE = 'lunaToolsLocalRestoreSettled';
     const isRestoreJournalMarker = (value) => Boolean(value) && !Array.isArray(value) &&
         typeof value.journalId === 'string' && value.journalId.length > 0;
 
-    const readPendingLocalRestoreKeys = async () => {
+    const readPendingLocalRestoreKeys = async ({ includeLegacySession = true } = {}) => {
         const stored = await chrome.storage.local.get(LOCAL_RESTORE_PENDING_KEY);
-        const value = stored[LOCAL_RESTORE_PENDING_KEY];
+        const value = await accessRestoreJournal(undefined, 'pending') ?? stored[LOCAL_RESTORE_PENDING_KEY];
         // An unexpected marker is not evidence of a completed transaction.
         const recordedKeys = isRestoreJournalMarker(value) ? value.keys : value;
         let keys = value === undefined ? [] : Array.isArray(recordedKeys) &&
             recordedKeys.every(key => LOCAL_KEYS.includes(key)) ? recordedKeys : LOCAL_KEYS;
-        const legacy = await chrome.storage.session.get(SESSION_RESTORE_PENDING_KEY);
-        if (legacy[SESSION_RESTORE_PENDING_KEY]) keys = [...keys, STORAGE_KEYS.SESSIONS];
-        return [...new Set(keys)];
-    };
-
-    const writePendingLocalRestoreKeys = async (keys, journalId = null) => {
-        if (keys.length) {
-            const marker = journalId ? { keys, journalId } : keys;
-            await chrome.storage.local.set({ [LOCAL_RESTORE_PENDING_KEY]: marker });
-        } else {
-            await chrome.storage.local.remove(LOCAL_RESTORE_PENDING_KEY);
+        if (includeLegacySession) {
+            const legacy = await chrome.storage.session.get(SESSION_RESTORE_PENDING_KEY);
+            if (legacy[SESSION_RESTORE_PENDING_KEY]) keys = [...keys, STORAGE_KEYS.SESSIONS];
         }
+        return [...new Set(keys)];
     };
 
     const runWithLocalDataStorageLock = async (operation, { requireLock = false } = {}) => {
@@ -746,8 +740,9 @@ document.addEventListener('DOMContentLoaded', () => {
     };
 
     // chrome.storage.local and .sync cannot share a transaction. Keep one
-    // recoverable copy outside their quotas until both writes have settled.
-    const accessRestoreJournal = async (record) => {
+    // recoverable copy and its pending marker outside their quotas until both
+    // writes have settled. Put or remove them in the same IndexedDB transaction.
+    const accessRestoreJournal = async (record, key = 'active') => {
         const database = await new Promise((resolve, reject) => {
             const request = indexedDB.open('lunatools-backup-restore', 1);
             request.onupgradeneeded = () => request.result.createObjectStore('journal');
@@ -760,8 +755,16 @@ document.addEventListener('DOMContentLoaded', () => {
                 const transaction = reading ? database.transaction('journal') :
                     database.transaction('journal', 'readwrite', { durability: 'strict' });
                 const journal = transaction.objectStore('journal');
-                const request = reading ? journal.get('active') :
+                const request = reading ? journal.get(key) :
                     record === null ? journal.delete('active') : journal.put(record, 'active');
+                if (record === null) {
+                    journal.delete('pending');
+                } else if (!reading) {
+                    journal.put({
+                        journalId: record.id,
+                        keys: [...new Set([...record.previouslyPending, ...record.localKeys])]
+                    }, 'pending');
+                }
                 transaction.oncomplete = () => resolve(request.result);
                 transaction.onabort = () => reject(transaction.error ||
                     new Error('복원 기록을 저장하거나 읽지 못했습니다.'));
@@ -772,18 +775,22 @@ document.addEventListener('DOMContentLoaded', () => {
     };
 
     const finishRestoreJournal = async (pendingKeys) => {
-        await writePendingLocalRestoreKeys(pendingKeys);
-        try {
-            await accessRestoreJournal(null);
-        } catch (error) {
-            // Without a pending marker an old journal cannot be replayed.
-            console.warn('LunaTools: 완료한 복원 기록을 정리하지 못했습니다.', error);
+        const stored = await chrome.storage.local.get(LOCAL_RESTORE_PENDING_KEY);
+        const legacyMarker = stored[LOCAL_RESTORE_PENDING_KEY];
+        if (pendingKeys.length && !sameStorageValue(legacyMarker, pendingKeys)) {
+            await chrome.storage.local.set({ [LOCAL_RESTORE_PENDING_KEY]: pendingKeys });
+        } else if (!pendingKeys.length && legacyMarker !== undefined) {
+            await chrome.storage.local.remove(LOCAL_RESTORE_PENDING_KEY);
         }
+        await accessRestoreJournal(null);
+        // An unchanged storage snapshot need not emit onChanged. Wake open panels
+        // after the pending record is cleared so they can read under the lock.
+        void chrome.runtime.sendMessage({ action: LOCAL_RESTORE_SETTLED_MESSAGE }).catch(() => {});
     };
 
     const recoverInterruptedRestore = async () => {
         const stored = await chrome.storage.local.get(LOCAL_RESTORE_PENDING_KEY);
-        const marker = stored[LOCAL_RESTORE_PENDING_KEY];
+        const marker = await accessRestoreJournal(undefined, 'pending') ?? stored[LOCAL_RESTORE_PENDING_KEY];
         if (!isRestoreJournalMarker(marker)) return null;
         const journal = await accessRestoreJournal();
         if (journal?.id !== marker.journalId) {
@@ -1018,7 +1025,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     // changed remote settings that would need another quota-limited write.
                     const localKeys = backupData.localKeysToReplace;
                     const syncKeys = backupData.syncKeysToReplace;
-                    const previouslyPending = await readPendingLocalRestoreKeys();
+                    const previouslyPending = await readPendingLocalRestoreKeys({ includeLegacySession: false });
                     if (localKeys.length) {
                         const journalId = crypto.randomUUID();
                         await accessRestoreJournal({
@@ -1027,9 +1034,6 @@ document.addEventListener('DOMContentLoaded', () => {
                                 .filter(key => hasOwn(localSnapshot, key)).map(key => [key, localSnapshot[key]])),
                             desiredLocal: backupData.local, desiredSync: backupData.sync
                         });
-                        await writePendingLocalRestoreKeys(
-                            [...new Set([...previouslyPending, ...localKeys])], journalId
-                        );
                     }
                     let localResult;
                     let committed = false;
@@ -1120,14 +1124,11 @@ document.addEventListener('DOMContentLoaded', () => {
     const recoverAndLoadOptions = async () => {
         setDataControlsDisabled(true);
         try {
-            const stored = await chrome.storage.local.get(LOCAL_RESTORE_PENDING_KEY);
-            if (isRestoreJournalMarker(stored[LOCAL_RESTORE_PENDING_KEY])) {
-                const recovered = await runWithLocalDataStorageLock(
-                    recoverInterruptedRestore, { requireLock: true }
-                );
-                if (recovered === 'committed') showStatus('중단된 복원 절차를 확인했습니다. 복원된 데이터를 사용할 수 있습니다.');
-                if (recovered === 'rolled-back') showStatus('중단된 복원 이전의 로컬 데이터를 복구했습니다.');
-            }
+            const recovered = await runWithLocalDataStorageLock(
+                recoverInterruptedRestore, { requireLock: true }
+            );
+            if (recovered === 'committed') showStatus('중단된 복원 절차를 확인했습니다. 복원된 데이터를 사용할 수 있습니다.');
+            if (recovered === 'rolled-back') showStatus('중단된 복원 이전의 로컬 데이터를 복구했습니다.');
         } catch (error) {
             showStatus(`중단된 복원 확인 실패: ${error.message}`, true);
         }

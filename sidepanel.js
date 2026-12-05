@@ -5,6 +5,7 @@ document.addEventListener('DOMContentLoaded', function() {
     const LOCAL_DATA_STORAGE_LOCK = 'lunatools-local-data-storage';
     const SESSION_RESTORE_PENDING_KEY = 'lunatools-session-restore-pending';
     const LOCAL_RESTORE_PENDING_KEY = 'lunatools-local-restore-pending';
+    const LOCAL_RESTORE_SETTLED_MESSAGE = 'lunaToolsLocalRestoreSettled';
     const runWithLocalDataStorageLock = async (operation, { requireLock = false } = {}) => {
         const lockManager = globalThis.navigator?.locks;
         if (!lockManager || typeof lockManager.request !== 'function') {
@@ -33,9 +34,30 @@ document.addEventListener('DOMContentLoaded', function() {
 
     const SESSION_RESTORE_UNRESOLVED_MESSAGE = '전체 복원 후 세션 데이터의 상태를 확인해야 합니다. 옵션 페이지에서 복구를 확인해주세요.';
     const LOCAL_RESTORE_UNRESOLVED_MESSAGE = '전체 복원 후 로컬 데이터의 상태를 확인해야 합니다. 옵션 페이지에서 복구를 확인해주세요.';
+
+    const readRestoreJournalMarker = async () => {
+        const database = await new Promise((resolve, reject) => {
+            const request = indexedDB.open('lunatools-backup-restore', 1);
+            request.onupgradeneeded = () => request.result.createObjectStore('journal');
+            request.onsuccess = () => resolve(request.result);
+            request.onerror = () => reject(request.error);
+        });
+        try {
+            return await new Promise((resolve, reject) => {
+                const transaction = database.transaction('journal');
+                const request = transaction.objectStore('journal').get('pending');
+                transaction.oncomplete = () => resolve(request.result);
+                transaction.onabort = () => reject(transaction.error ||
+                    new Error('복원 기록을 확인하지 못했습니다.'));
+            });
+        } finally {
+            database.close();
+        }
+    };
+
     const assertLocalRestoreSettled = async (key) => {
         const pending = await chrome.storage.local.get(LOCAL_RESTORE_PENDING_KEY);
-        const value = pending[LOCAL_RESTORE_PENDING_KEY];
+        const value = await readRestoreJournalMarker() ?? pending[LOCAL_RESTORE_PENDING_KEY];
         const keys = typeof value?.journalId === 'string' && value.journalId.length > 0
             ? value.keys : value;
         if (value !== undefined && (!Array.isArray(keys) ||
@@ -213,20 +235,27 @@ document.addEventListener('DOMContentLoaded', function() {
         const movementWatchedTabIds = new Set();
         const watchedGroupTabIds = new Map();
         const interactedTabIds = new Set();
-        const pendingInteractionCounts = new Map();
+        const pendingInteractions = new Map();
         const pendingWindowFocusChecks = new Set();
         let focusGeneration = 0;
         let stopped = false;
 
         const beginPendingInteraction = (tabId) => {
             if (stopped || !Number.isInteger(tabId)) return false;
-            pendingInteractionCounts.set(tabId, (pendingInteractionCounts.get(tabId) || 0) + 1);
+            let pending = pendingInteractions.get(tabId);
+            if (!pending) {
+                pending = { count: 0 };
+                pending.finished = new Promise(resolve => { pending.resolve = resolve; });
+                pendingInteractions.set(tabId, pending);
+            }
+            pending.count++;
             return true;
         };
         const finishPendingInteraction = (tabId) => {
-            const count = pendingInteractionCounts.get(tabId) || 0;
-            if (count <= 1) pendingInteractionCounts.delete(tabId);
-            else pendingInteractionCounts.set(tabId, count - 1);
+            const pending = pendingInteractions.get(tabId);
+            if (!pending || --pending.count > 0) return;
+            pendingInteractions.delete(tabId);
+            pending.resolve();
         };
         const rememberWatchedTab = (tabOrId) => {
             const tabId = Number.isInteger(tabOrId) ? tabOrId : tabOrId?.id;
@@ -388,7 +417,10 @@ document.addEventListener('DOMContentLoaded', function() {
             hasInteracted(tabId) {
                 // Window focus checks are asynchronous. A destructive operation
                 // must keep a tab while its highlight/activation is being checked.
-                return interactedTabIds.has(tabId) || pendingInteractionCounts.has(tabId);
+                return interactedTabIds.has(tabId) || pendingInteractions.has(tabId);
+            },
+            getPendingInteraction(tabId) {
+                return pendingInteractions.get(tabId)?.finished;
             },
             stop() {
                 if (stopped) return;
@@ -406,7 +438,8 @@ document.addEventListener('DOMContentLoaded', function() {
                 movementWatchedTabIds.clear();
                 watchedGroupTabIds.clear();
                 interactedTabIds.clear();
-                pendingInteractionCounts.clear();
+                for (const pending of pendingInteractions.values()) pending.resolve();
+                pendingInteractions.clear();
                 pendingWindowFocusChecks.clear();
             }
         };
@@ -3835,6 +3868,11 @@ document.addEventListener('DOMContentLoaded', function() {
             if (UI.intervalInput) UI.intervalInput.addEventListener('blur', () => {
                 if (runOptionRefreshNeeded) void loadOptions();
             });
+            const refreshRunOptionsFromStorage = () => {
+                runOptionRefreshNeeded = true;
+                updateButtonState();
+                void loadOptions();
+            };
             chrome.storage.onChanged.addListener((changes, area) => {
                 if (area !== 'local') return;
                 if (Object.prototype.hasOwnProperty.call(changes, CONFIG.URL_LISTS_KEY) ||
@@ -3845,10 +3883,13 @@ document.addEventListener('DOMContentLoaded', function() {
                 }
                 if (Object.prototype.hasOwnProperty.call(changes, CONFIG.STORAGE_KEY) ||
                     Object.prototype.hasOwnProperty.call(changes, LOCAL_RESTORE_PENDING_KEY)) {
-                    runOptionRefreshNeeded = true;
-                    updateButtonState();
-                    void loadOptions();
+                    refreshRunOptionsFromStorage();
                 }
+            });
+            chrome.runtime.onMessage.addListener(message => {
+                if (message?.action !== LOCAL_RESTORE_SETTLED_MESSAGE) return;
+                void loadSavedLists();
+                refreshRunOptionsFromStorage();
             });
 
             if (UI.saveListButton) {
@@ -4628,6 +4669,9 @@ document.addEventListener('DOMContentLoaded', function() {
           void refreshCommittedSessions();
         }
       });
+      chrome.runtime.onMessage.addListener(message => {
+        if (message?.action === LOCAL_RESTORE_SETTLED_MESSAGE) void refreshCommittedSessions();
+      });
 
       const isDuplicateSessionName = (name, excludeId = null, sessions = allSessions) =>
         sessions.some(s => String(s.id) !== String(excludeId) && s.name === name);
@@ -5329,12 +5373,20 @@ document.addEventListener('DOMContentLoaded', function() {
               // to assign a URL, since that tab may belong to the user.
               for (let attempt = 0; ; attempt += 1) {
                 if (attempt >= CONSTANTS.LIMITS.MAX_RESTORE_TABS) {
-                  throw new Error('복원 중 탭이 계속 교체되어 URL 적용을 중단했습니다.');
+                  throw new Error('복원 중 탭 상태를 안정적으로 확인하지 못해 URL 적용을 중단했습니다.');
                 }
                 const tabId = restoreTab.currentTabId;
                 try {
                   const livePlaceholderTab = await chrome.tabs.get(tabId);
                   if (restoreTab.currentTabId !== tabId) continue;
+                  const pendingInteraction = tabInteractionTracker.getPendingInteraction(tabId);
+                  if (pendingInteraction) {
+                    // A newly created window can activate its first tab while
+                    // staying unfocused. Wait for the event's focus check,
+                    // then re-read the placeholder before assigning any URL.
+                    await pendingInteraction;
+                    continue;
+                  }
                   const placeholderStateIsSafe =
                     livePlaceholderTab.windowId === restoreTab.windowId &&
                     Boolean(livePlaceholderTab.pinned) === restoreTab.expectedPinned &&

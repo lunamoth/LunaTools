@@ -1877,7 +1877,10 @@ async function lunaToolsWriteTextToClipboard(text) {
     const NUMERIC_UNIT_DENOMINATOR = new RegExp(
         String.raw`^[^\S\r\n]*(?:[/⁄∕]|per\b)[^\S\r\n]*(${NUMERIC_TOKEN_PATTERN_SOURCE})`, 'iu'
     );
-    const DIGITAL_TRAILING_PER_SECOND = /^[^\S\r\n]+(?<unit>초)당(?![\p{L}\p{M}\p{N}_])(?!\s*[+\-−.\d])/u;
+    const DIGITAL_TRAILING_PERIOD = new RegExp(
+        String.raw`^[^\S\r\n\u2028\u2029]+${DIGITAL_PERIOD_SOURCE}[^\S\r\n\u2028\u2029]*당(?![\p{L}\p{M}\p{N}_])(?![^\S\r\n\u2028\u2029]*[+\-−.\d])`, 'u'
+    );
+    const DAY_IN_MILLISECONDS = 24 * 60 * 60 * 1000;
     const UNCONSUMED_UNIT_SUFFIX = /^\s*(?:[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻]|\^\s*[+\-−]?\s*\d|(?:[\/⁄∕·⋅*×]|per\b)\s*(?:[\p{L}µμ°Ω%]|\())/iu;
     // Uncertainty and ratio expressions are not standalone scalar values.
     // Reject both operands of "10 ± 2 kg" / "USD 1:2" instead of silently
@@ -1887,6 +1890,10 @@ async function lunaToolsWriteTextToClipboard(text) {
     // 1억 ± 2만 원). Checking only plain digits loses that operand.
     const KOREAN_CURRENCY_GRAMMAR_SUFFIX_PATTERN_SOURCE = String.raw`(?:이었습니다|이었습니까|이었지만|이었으며|이었고|이었던|이었다|였습니다|였습니까|였지만|였으며|였고|였던|였다|입니다|입니까|이에요|예요|이라고|이라는|이라면|이라도|이어서|이므로|이고|이며|이지만|이면|인데|이다|라고|라는|라면|라도|라서|부터|까지|에서|에게|한테|께서|으로|처럼|만큼|마다|조차|마저|밖에|어치|짜리|가량|정도|수준|보다|은|는|이|가|을|를|의|에|께|로|와|과|도|만|쯤|당)`;
     const CURRENCY_CONTEXT_TOKEN_PATTERN_SOURCE = `(?:${Config.CURRENCY_PATTERNS.map(pattern => `(?:${pattern.regex.source})`).join('|')})`;
+    const YEN_SYMBOL_CODES = ['CNY', 'JPY'];
+    const DOLLAR_SYMBOL_CODES = ['USD', 'CAD', 'AUD', 'SGD', 'HKD', 'NZD', 'MXN'];
+    const CURRENCY_QUALIFIER_SOURCE = String.raw`[\t\p{Zs}]*\([\t\p{Zs}]*(${[...YEN_SYMBOL_CODES, ...DOLLAR_SYMBOL_CODES].join('|')})[\t\p{Zs}]*\)`;
+    const CURRENCY_QUALIFIER_REGEX = new RegExp(`^${CURRENCY_QUALIFIER_SOURCE}`, 'iu');
     // Korean numerals must end at a token boundary (or a complete currency
     // token). Otherwise "이벤트" / "사이트" starts with a false 2 / 4.
     const NUMERIC_CONTEXT_VALUE_PATTERN_SOURCE = String.raw`(?:${UNSIGNED_NUMERIC_TOKEN_PATTERN_SOURCE}(?:\s*(?:trillions?|billions?|millions?|thousands?|bln|mln|tln|bn|mn|tn|[BMKT]|[천백십경조억만]+))?|(?<![\p{L}\p{M}\p{N}\p{Pc}])[일이삼사오육칠팔구영천백십경조억만]+(?=$|[^\p{L}\p{M}\p{N}\p{Pc}]|${CURRENCY_CONTEXT_TOKEN_PATTERN_SOURCE}(?:${KOREAN_CURRENCY_GRAMMAR_SUFFIX_PATTERN_SOURCE})?(?![\p{L}\p{M}\p{N}\p{Pc}])))`;
@@ -1910,14 +1917,14 @@ async function lunaToolsWriteTextToClipboard(text) {
     // whole expression instead of discarding the first amount and returning
     // the second one. Keep this separate from clock-time punctuation rules.
     const CURRENCY_COMPOUND_LEFT_CONTEXT_REGEX = new RegExp(
-        `(?:${NUMERIC_CONTEXT_VALUE_PATTERN_SOURCE})\\s*(?:${CURRENCY_CONTEXT_TOKEN_PATTERN_SOURCE}\\s*)?(?:${COMPOUND_NUMERIC_OPERATOR_PATTERN_SOURCE}|:)\\s*(?:${CURRENCY_CONTEXT_TOKEN_PATTERN_SOURCE}\\s*)?$`, 'iu'
+        `(?:${NUMERIC_CONTEXT_VALUE_PATTERN_SOURCE})\\s*(?:${CURRENCY_CONTEXT_TOKEN_PATTERN_SOURCE}\\s*)?(?:${CURRENCY_QUALIFIER_SOURCE}\\s*)?(?:${COMPOUND_NUMERIC_OPERATOR_PATTERN_SOURCE}|:)\\s*(?:${CURRENCY_CONTEXT_TOKEN_PATTERN_SOURCE}\\s*)?$`, 'iu'
     );
     const CURRENCY_COMPOUND_RIGHT_CONTEXT_REGEX = new RegExp(
         `^\\s*(?:${COMPOUND_NUMERIC_OPERATOR_PATTERN_SOURCE}|:)\\s*(?:${CURRENCY_CONTEXT_TOKEN_PATTERN_SOURCE}\\s*)?[+\\-\\u2212\\uFE63\\uFF0D]?(?:${NUMERIC_CONTEXT_VALUE_PATTERN_SOURCE})`, 'iu'
     );
     const LEADING_NUMERIC_SIGN_REGEX = /^[+\-\u2212\uFE63\uFF0D]/u;
     const NUMERIC_VALUE_BEFORE_SIGN_REGEX = new RegExp(
-        `(?:${NUMERIC_CONTEXT_VALUE_PATTERN_SOURCE})(?:[\\t\\p{Zs}]*(?:${CURRENCY_CONTEXT_TOKEN_PATTERN_SOURCE}))?[\\t\\p{Zs}]*$`,
+        `(?:${NUMERIC_CONTEXT_VALUE_PATTERN_SOURCE})(?:[\\t\\p{Zs}]*(?:${CURRENCY_CONTEXT_TOKEN_PATTERN_SOURCE}))?(?:${CURRENCY_QUALIFIER_SOURCE})?[\\t\\p{Zs}]*$`,
         'iu'
     );
     const PHYSICAL_UNIT_REGEX_CACHE = new WeakMap();
@@ -2472,8 +2479,19 @@ async function lunaToolsWriteTextToClipboard(text) {
         },
 
         _isValidDate(year, monthIndex, day) {
-            const d = new Date(year, monthIndex, day);
-            return d.getFullYear() === year && d.getMonth() === monthIndex && d.getDate() === day;
+            const date = new Date(Date.UTC(year, monthIndex, day));
+            return date.getUTCFullYear() === year && date.getUTCMonth() === monthIndex && date.getUTCDate() === day;
+        },
+
+        _resolveWallClock(wallClockMs, ianaTimeZone, fixedOffset) {
+            const clock = new Date(wallClockMs);
+            const offsets = ianaTimeZone
+                ? this._getOffsetStringsForIANA(ianaTimeZone, clock.getUTCFullYear(),
+                    clock.getUTCMonth(), clock.getUTCDate(), clock.getUTCHours(), clock.getUTCMinutes())
+                : [fixedOffset];
+            return offsets.map(offset => ({
+                offset, instant: wallClockMs - this._parseGmtOffsetMinutes(offset) * 60 * 1000
+            }));
         },
 
         _readDateAfterClock: function(tail) {
@@ -2714,7 +2732,8 @@ async function lunaToolsWriteTextToClipboard(text) {
                 // the source timezone's current calendar. Around New Year the
                 // browser and source may already be in different years.
                 const sourceZone = resolvedIanaTimeZone || this._parseGmtOffsetMinutes(resolvedTzOffsetString);
-                const inheritedRangeDate = !hasWrittenDate && previousRange?.zone === sourceZone ? previousRange : null;
+                const inheritedRangeDate = !hasWrittenDate && previousRange &&
+                    (previousRange.zone === sourceZone || previousRange.hasExplicitDate) ? previousRange : null;
                 const hasExplicitDate = hasWrittenDate || inheritedRangeDate?.hasExplicitDate === true;
                 if (inheritedRangeDate) {
                     ({ year, monthIndex, day } = inheritedRangeDate);
@@ -2738,50 +2757,48 @@ async function lunaToolsWriteTextToClipboard(text) {
                 }
 
                 const sourceClockSeconds = (rollsToNextDay ? 24 : hour) * 3600 + minute * 60 + second;
-                if (inheritedRangeDate && sourceClockSeconds < inheritedRangeDate.sourceClockSeconds) {
-                    const followingDay = new Date(Date.UTC(year, monthIndex, day));
-                    followingDay.setUTCDate(followingDay.getUTCDate() + 1);
-                    year = followingDay.getUTCFullYear();
-                    monthIndex = followingDay.getUTCMonth();
-                    day = followingDay.getUTCDate();
+                let calendarMs = Date.UTC(year, monthIndex, day);
+                const resolveOnDate = () => this._resolveWallClock(calendarMs + sourceClockSeconds * 1000,
+                    resolvedIanaTimeZone, resolvedTzOffsetString);
+                let instants = resolveOnDate();
+                if (inheritedRangeDate) {
+                    const isAfterRangeStart = ({ instant }) => instant >= inheritedRangeDate.firstInstant;
+                    const sameDayInstants = instants.filter(isAfterRangeStart);
+                    // Judge overnight rollover using UTC instants. Wall-clock
+                    // values alone give the wrong order across zones and during
+                    // a repeated hour when daylight saving time ends.
+                    const earlierSameZoneClock = sourceZone === inheritedRangeDate.zone &&
+                        sourceClockSeconds < inheritedRangeDate.sourceClockSeconds;
+                    if (sameDayInstants.length === 0 && (instants.length || earlierSameZoneClock)) {
+                        calendarMs += DAY_IN_MILLISECONDS;
+                        instants = resolveOnDate().filter(isAfterRangeStart);
+                    } else {
+                        instants = sameDayInstants;
+                    }
                 }
-                const rangeSourceDate = { year, monthIndex, day };
-                if (rollsToNextDay) {
-                    const nextDate = new Date(Date.UTC(year, monthIndex, day));
-                    nextDate.setUTCDate(nextDate.getUTCDate() + 1);
-                    year = nextDate.getUTCFullYear();
-                    monthIndex = nextDate.getUTCMonth();
-                    day = nextDate.getUTCDate();
-                }
-
-                const resolvedOffsets = resolvedIanaTimeZone
-                    ? this._getOffsetStringsForIANA(resolvedIanaTimeZone, year, monthIndex, day, hour, minute)
-                    : [resolvedTzOffsetString];
-                if (resolvedOffsets.length === 0) continue;
+                if (instants.length === 0) continue;
                 if (nextRangeClock) {
+                    const calendar = new Date(calendarMs);
                     rangeContext = {
                         clock: nextRangeClock,
                         zone: sourceZone,
-                        ...rangeSourceDate, sourceClockSeconds, hasExplicitDate
+                        year: calendar.getUTCFullYear(),
+                        monthIndex: calendar.getUTCMonth(),
+                        day: calendar.getUTCDate(),
+                        firstInstant: Math.min(...instants.map(({ instant }) => instant)),
+                        sourceClockSeconds, hasExplicitDate
                     };
                 }
 
-                for (const offsetString of resolvedOffsets) {
-                    try {
-                        const monthNameForParse = Config.MONTH_NAMES_EN_FULL[monthIndex];
-                        const dateStringForParsing = `${monthNameForParse} ${day}, ${year} ${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}:${String(second).padStart(2, '0')} ${offsetString}`;
-                        const sourceDate = new Date(dateStringForParsing);
-
-                        if (isNaN(sourceDate.getTime())) continue;
-                        results.push({
-                            date: sourceDate,
-                            originalText: resolvedOffsets.length > 1
-                                ? `${originalMatch.trim()} (${offsetString.replace(/^GMT/, 'UTC')}, 중복 시각)`
-                                : originalMatch.trim(),
-                            hasExplicitDate,
-                            hasExplicitSeconds: Boolean(secondStr)
-                        });
-                    } catch (e) {  }
+                for (const { instant, offset } of instants) {
+                    results.push({
+                        date: new Date(instant),
+                        originalText: instants.length > 1
+                            ? `${originalMatch.trim()} (${offset.replace(/^GMT/, 'UTC')}, 중복 시각)`
+                            : originalMatch.trim(),
+                        hasExplicitDate,
+                        hasExplicitSeconds: Boolean(secondStr)
+                    });
                 }
             }
             return results;
@@ -3226,6 +3243,17 @@ async function lunaToolsWriteTextToClipboard(text) {
             if (token.length > 1) return 3;
             return 1;
         },
+        _getCurrencySymbolQualifier: function(token, originalText, expressionEnd) {
+            const codes = /^[¥￥]$/u.test(token) ? YEN_SYMBOL_CODES :
+                /^[$＄]$/u.test(token) ? DOLLAR_SYMBOL_CODES : null;
+            if (!codes) return null;
+
+            // A nearby ISO code qualifies a bare symbol on the same line,
+            // e.g. "¥100 (CNY)" or "$50 (CAD)".
+            const match = CURRENCY_QUALIFIER_REGEX.exec(originalText.slice(expressionEnd));
+            const code = match?.[1].toUpperCase();
+            return codes.includes(code) ? { code, end: expressionEnd + match[0].length } : null;
+        },
         _doCurrencyCandidatesOverlap: function(a, b) {
             return a.expressionStart < b.expressionEnd && b.expressionStart < a.expressionEnd;
         },
@@ -3348,7 +3376,9 @@ async function lunaToolsWriteTextToClipboard(text) {
                         return null;
                     }
                     const expressionStart = prefixSignContext.expressionStart;
-                    const expressionEnd = currencyEnd + leadingAmountCandidate.endOffset;
+                    const amountEnd = currencyEnd + leadingAmountCandidate.endOffset;
+                    const qualifier = TextExtractor._getCurrencySymbolQualifier(matchedCurrencyText, originalText, amountEnd);
+                    const expressionEnd = qualifier?.end ?? amountEnd;
                     if (TextExtractor._isCompoundNumericCandidate(originalText, {
                         startOffset: expressionStart,
                         endOffset: expressionEnd,
@@ -3356,13 +3386,13 @@ async function lunaToolsWriteTextToClipboard(text) {
                     })) return null;
                     return {
                         amount: parsedLeading.amount * prefixSignContext.multiplier,
-                        currencyCode,
+                        currencyCode: qualifier?.code ?? currencyCode,
                         originalText: originalText.slice(expressionStart, expressionEnd).trim(),
                         matchedCurrencyText,
                         magnitudeAmountText: parsedLeading.magnitudeAmountText,
                         expressionStart,
                         expressionEnd,
-                        tokenStrength,
+                        tokenStrength: qualifier ? 4 : tokenStrength,
                         matchedCurrencyLength: matchedCurrencyText.length,
                         patternIndex
                     };
@@ -3385,7 +3415,8 @@ async function lunaToolsWriteTextToClipboard(text) {
                         return null;
                     }
                     const expressionStart = prefixSignContext.expressionStart;
-                    const expressionEnd = currencyEnd;
+                    const qualifier = TextExtractor._getCurrencySymbolQualifier(matchedCurrencyText, originalText, currencyEnd);
+                    const expressionEnd = qualifier?.end ?? currencyEnd;
                     if (TextExtractor._isCompoundNumericCandidate(originalText, {
                         startOffset: expressionStart,
                         endOffset: expressionEnd,
@@ -3393,13 +3424,13 @@ async function lunaToolsWriteTextToClipboard(text) {
                     })) return null;
                     return {
                         amount: parsedTrailing.amount * prefixSignContext.multiplier,
-                        currencyCode,
+                        currencyCode: qualifier?.code ?? currencyCode,
                         originalText: originalText.slice(expressionStart, expressionEnd).trim(),
                         matchedCurrencyText,
                         magnitudeAmountText: parsedTrailing.magnitudeAmountText,
                         expressionStart,
                         expressionEnd,
-                        tokenStrength,
+                        tokenStrength: qualifier ? 4 : tokenStrength,
                         matchedCurrencyLength: matchedCurrencyText.length,
                         patternIndex
                     };
@@ -3508,7 +3539,7 @@ async function lunaToolsWriteTextToClipboard(text) {
             const after = text.slice(end);
             const prefix = before.trimEnd().endsWith('당') ? DIGITAL_PERIOD_PREFIX.exec(before) : null;
             const slashPeriod = DIGITAL_PERIOD_SUFFIX.exec(after);
-            const suffix = slashPeriod || DIGITAL_TRAILING_PER_SECOND.exec(after);
+            const suffix = slashPeriod || DIGITAL_TRAILING_PERIOD.exec(after);
             const englishSuffix = DIGITAL_ENGLISH_PERIOD_SUFFIX.exec(after);
             const consumedTail = suffix?.[0].length || englishSuffix?.[0].length || 0;
             const remainder = after.slice(consumedTail);
