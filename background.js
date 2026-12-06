@@ -47,6 +47,7 @@ let unsavedExchangeRateTable = null;
 let tabCountBadgeUpdatePromise = null;
 let tabCountBadgeUpdateRequested = false;
 let tabMuteCommandQueue = Promise.resolve();
+let tabLayoutCommandQueue = Promise.resolve();
 
 function normalizeCurrencyCode(value) {
   return String(value || '').trim().toUpperCase();
@@ -720,14 +721,8 @@ if (chrome.runtime.onStartup) {
 chrome.contextMenus.onClicked.addListener((info, tab) => {
   if (info.menuItemId !== CONTEXT_MENU_ID_MERGE_TABS) return;
 
-  void (async () => {
-    try {
-      await ensureTabCacheInitialized();
-      await tabManager.mergeAllWindows(tab?.windowId);
-    } catch (error) {
-      console.error('LunaTools: 컨텍스트 메뉴 명령 처리 실패', error);
-    }
-  })();
+  void queueTabLayoutCommand(() => tabManager.mergeAllWindows(tab?.windowId))
+    .catch(error => console.error('LunaTools: 컨텍스트 메뉴 명령 처리 실패', error));
 });
 
 
@@ -1722,6 +1717,17 @@ async function ensureTabCacheInitialized() {
   return tabCacheInitializationPromise;
 }
 
+function queueTabLayoutCommand(operation) {
+  // Sorting and merging both move tabs and groups using saved indices and
+  // window IDs. Take the next snapshot only after the previous move finishes.
+  const queued = tabLayoutCommandQueue.then(async () => {
+    await ensureTabCacheInitialized();
+    return operation();
+  });
+  tabLayoutCommandQueue = queued.catch(() => {});
+  return queued;
+}
+
 function queueMuteCommand(command, commandTab) {
   // Capture the target before waiting for earlier commands. The focused tab may
   // change while an all-tabs command is still updating tabs.
@@ -1769,8 +1775,7 @@ function queueMuteCommand(command, commandTab) {
 async function handleCommand(command, tab) {
   try {
     if (command === "sort-tabs") {
-      await ensureTabCacheInitialized();
-      await tabManager.sortTabsInCurrentWindow(tab?.windowId);
+      await queueTabLayoutCommand(() => tabManager.sortTabsInCurrentWindow(tab?.windowId));
     } else if (command === "toggle-mute-current" || command === "toggle-mute-all") {
       await queueMuteCommand(command, tab);
     }

@@ -2005,20 +2005,25 @@ async function lunaToolsWriteTextToClipboard(text) {
     const POST_CLOCK_SEPARATOR = String.raw`(?:[\t\p{Zs}]+on[\t\p{Zs}]+|[\t\p{Zs}]*,[\t\p{Zs}]*|[\t\p{Zs}]+)`;
     const POST_CLOCK_CALENDAR = String.raw`(?:${WEEKDAY_SOURCE}(?:[\t\p{Zs}]*,[\t\p{Zs}]*|[\t\p{Zs}]+))?(?:${CALENDAR_DATE_SOURCE})(?![\p{L}\p{M}\p{N}\p{Pc}/-]|[.]\d)`;
     // Treat whitespace runs as one unit to avoid backtracking through a long gap.
-    const DATE_CLOCK_SEPARATOR = String.raw`(?:\.(?=\s|$))?\s*(?!\s)(?:,\s*(?!\s))?(?:${WEEKDAY_SOURCE}\s*(?!\s)(?:,\s*(?!\s))?)?`;
+    // A numeric day or year cannot share its digits with the following hour.
+    const DATE_CLOCK_SEPARATOR = String.raw`(?:(?<!\d)|(?=[\s,.(]))(?:\.(?=\s|$))?\s*(?!\s)(?:,\s*(?!\s))?(?:${WEEKDAY_SOURCE}\s*(?!\s)(?:,\s*(?!\s))?)?`;
+    const MONTH_BEFORE_BARE_HOUR = new RegExp(String.raw`(?<![\p{L}\p{M}\p{N}\p{Pc}])(?:${MONTH_NAME_SOURCE})\.?\s+$`, 'iu');
     const ZONE_ABBREVIATIONS = [...Object.keys(Config.TIMEZONE_FIXED_OFFSETS), ...Object.keys(Config.TIMEZONE_LOOKUP)].join('|');
+    const UTC_OFFSET_SOURCE = String.raw`(?:UTC|GMT)[+\-\u2212\uFE63\uFF0D]\d{1,2}(?::?\d{2})?`;
+    const TIME_ZONE_SOURCE = String.raw`${UTC_OFFSET_SOURCE}|${ZONE_ABBREVIATIONS}|\b(?:Pacific|Mountain|Central|Eastern|Atlantic|Alaska|Hawaii|Greenwich Mean|Coordinated Universal)(?: Standard| Daylight| European)? Time\b`;
+    const CLOCK_AM_PM_SOURCE = String.raw`a\.?m\.?|p\.?m\.?`;
+    const JOINED_TIME_RANGE_SEPARATOR_SOURCE = String.raw`[-\u2212\uFE63\uFF0D](?=(?:(?:오전|오후)\s*)?\d{1,2}(?::\d{2}){0,2}(?:\s*(?:${CLOCK_AM_PM_SOURCE}))?\s+(?:${TIME_ZONE_SOURCE})(?![\p{L}\p{M}\p{N}\p{Pc}]))`;
     const TIME_RANGE_SEPARATOR = /^[^\S\r\n\u2028\u2029]*[-\u2212\uFE63\uFF0D\u2010-\u2015~～][^\S\r\n\u2028\u2029]*/u;
     // A dash joined to a time zone must either begin a complete time range
     // or be consumed as part of a numeric UTC/GMT offset.
-    const IMMEDIATE_TIME_RANGE_SEPARATOR_SOURCE = String.raw`(?:[\u2010-\u2015~～]|[-\u2212\uFE63\uFF0D](?=[^\S\r\n\u2028\u2029]))`;
-    const IMMEDIATE_TIME_RANGE_SEPARATOR = new RegExp('^' + IMMEDIATE_TIME_RANGE_SEPARATOR_SOURCE, 'u');
+    const IMMEDIATE_TIME_RANGE_SEPARATOR_SOURCE = String.raw`(?:[\u2010-\u2015~～]|[-\u2212\uFE63\uFF0D](?=[^\S\r\n\u2028\u2029])|${JOINED_TIME_RANGE_SEPARATOR_SOURCE})`;
+    const IMMEDIATE_TIME_RANGE_SEPARATOR = new RegExp('^' + IMMEDIATE_TIME_RANGE_SEPARATOR_SOURCE, 'iu');
     const CLOCK_WITH_ZONE_SOURCE =
         '(?:at\\s+)?' +
         '(?:(오전|오후)\\s*)?' +
         '(\\d{1,2})(?::(\\d{2}))?(?::(\\d{2}))?' +
-        '\\s*(a\\.?m\\.?|p\\.?m\\.?)?' +
-        '\\s+((?:UTC|GMT)[+\\-\\u2212\\uFE63\\uFF0D]\\d{1,2}(?::?\\d{2})?|' + ZONE_ABBREVIATIONS +
-        '|\\b(?:Pacific|Mountain|Central|Eastern|Atlantic|Alaska|Hawaii|Greenwich Mean|Coordinated Universal)(?: Standard| Daylight| European)? Time\\b)' +
+        `(?:\\s*(${CLOCK_AM_PM_SOURCE}))?` +
+        `\\s+((?:UTC|GMT)(?=${JOINED_TIME_RANGE_SEPARATOR_SOURCE})|${TIME_ZONE_SOURCE})` +
         '(?:\\s+Time)?' +
         // Do not truncate unsupported fractional offsets such as UTC+9.5
         // or GMT+5,5 to whole hours. Sentence punctuation stays valid.
@@ -2535,8 +2540,11 @@ async function lunaToolsWriteTextToClipboard(text) {
                         REGEXES.TIME_EXTRACTION_PATTERN.lastIndex += trailingDate[0].length;
                     }
                 }
-                // A numeric operand is not a standalone clock time (10^3 UTC).
                 const leftContext = inputText.slice(0, match.index);
+                // A bare day after a month (e.g. July 21 UTC) is not an hour.
+                if (!dateParts.some(Boolean) && !minuteStr && !koreanAmPmStr && !ampmStr &&
+                    MONTH_BEFORE_BARE_HOUR.test(leftContext)) continue;
+                // A numeric operand is not a standalone clock time (10^3 UTC).
                 const rightContext = inputText.slice(REGEXES.TIME_EXTRACTION_PATTERN.lastIndex);
                 const rangeSeparator = TIME_RANGE_SEPARATOR.exec(rightContext);
                 // A dash between two complete timezone-qualified clocks is a
@@ -4677,7 +4685,7 @@ async function lunaToolsWriteTextToClipboard(text) {
                     if (msgData.titleHtml) { const titleEl = document.createElement('div'); titleEl.appendChild(Utils.createSafeHtmlFragment(msgData.titleHtml)); textContentDiv.appendChild(titleEl); }
                     if (msgData.contentHtml) { const contentEl = document.createElement('div'); contentEl.appendChild(Utils.createSafeHtmlFragment(msgData.contentHtml)); if (msgData.titleHtml && contentEl.childNodes.length > 0) contentEl.style.marginTop = '4px'; textContentDiv.appendChild(contentEl); }
                     itemDiv.appendChild(textContentDiv);
-                    if (!isLoadingState && !isErrorState && !Utils.isInvalidString(msgData.copyText) && !msgData.isError) {
+                    if (!isLoadingState && !msgData.isError && !Utils.isInvalidString(msgData.copyText)) {
                         const copyBtn = document.createElement('button'); copyBtn.textContent = UI_STRINGS.COPY_BUTTON_TEXT; copyBtn.className = 'smart-converter-copy-btn'; copyBtn.title = UI_STRINGS.COPY_BUTTON_TITLE;
                         
                         copyBtn.addEventListener('click', (e) => {

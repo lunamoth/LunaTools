@@ -728,21 +728,21 @@ document.addEventListener('DOMContentLoaded', function() {
             return pendingUrl || committedUrl;
         };
 
-        // Process large URL lists without creating a second array containing every
-        // line. Yield between batches so a maximum-size TXT file or pasted list
-        // cannot monopolize the side panel's main thread for the entire scan.
+        // Read LF, CRLF and CR without copying a large file just to normalize it.
+        // Yield between batches so a maximum-size TXT file cannot monopolize the panel.
         const visitUrlTextLines = async (inputText, visitLine, isCancelled = () => false) => {
             const text = String(inputText ?? '');
+            const lineBreak = /\r\n?|\n/g;
             let start = 0;
             let lineCount = 0;
             let lastYieldAt = performance.now();
 
             while (start <= text.length) {
                 if ((lineCount & 255) === 0 && isCancelled()) return false;
-                const end = text.indexOf('\n', start);
-                visitLine(text.slice(start, end < 0 ? text.length : end));
-                if (end < 0) break;
-                start = end + 1;
+                const separator = lineBreak.exec(text);
+                visitLine(text.slice(start, separator?.index ?? text.length));
+                if (!separator) break;
+                start = lineBreak.lastIndex;
                 lineCount++;
 
                 if ((lineCount & 255) === 0 && performance.now() - lastYieldAt >= 12) {
@@ -1042,17 +1042,17 @@ document.addEventListener('DOMContentLoaded', function() {
         const countStoredUrlLines = (urlsText) => {
             if (typeof urlsText !== 'string' || urlsText.length === 0) return 0;
 
-            // split/filter는 저장 한도에 가까운 큰 목록에서 수십만~수백만 개의
-            // 임시 문자열/배열 원소를 만들 수 있습니다. 드롭다운의 개수 표시는
-            // 원문을 변경할 필요가 없으므로 LF 경계만 한 번 순회해 같은 결과를 냅니다.
+            // Count nonempty lines without allocating a string or match per line.
+            // Both characters in CRLF are boundaries, and the empty line is ignored.
             let count = 0;
             let lineStart = 0;
-            for (let index = 0; index <= urlsText.length; index += 1) {
-                if (index !== urlsText.length && urlsText.charCodeAt(index) !== 10) continue;
+            for (let index = 0; index < urlsText.length; index += 1) {
+                const character = urlsText.charCodeAt(index);
+                if (character !== 10 && character !== 13) continue;
                 if (index > lineStart) count += 1;
                 lineStart = index + 1;
             }
-            return count;
+            return count + (lineStart < urlsText.length ? 1 : 0);
         };
 
         const parseStoredListMap = (value) => {
@@ -3149,16 +3149,19 @@ document.addEventListener('DOMContentLoaded', function() {
         const hasCommittedTabNavigation = (tab) => !tab?.pendingUrl &&
             Boolean(normalizeBrowserTabUrl(tab?.url));
 
-        async function waitForTabUrlAssignment(tabId, initialTab = null) {
+        async function waitForTabUrlAssignment(tabId, initialTab, isCancelled) {
             const deadline = Date.now() + CONFIG.DELAY_LOADING_NAVIGATION_WAIT_MS;
             let latestTab = initialTab;
 
             // Wait for Chrome to commit a web URL before considering discard.
             while (!hasCommittedTabNavigation(latestTab) && Date.now() < deadline) {
+                if (isCancelled()) return;
                 await wait(100);
+                if (isCancelled()) return;
                 latestTab = await chrome.tabs.get(tabId);
             }
 
+            if (isCancelled()) return;
             if (!normalizeBrowserTabUrl(latestTab?.pendingUrl || latestTab?.url)) {
                 throw new Error('새 탭에 대상 URL이 할당되지 않았습니다.');
             }
@@ -3195,7 +3198,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 currentUrl === expectedUrl && hasOriginalCommittedUrl;
         };
 
-        async function createAndDiscardTab(url, targetWindowId, interactionTracker = null) {
+        async function createAndDiscardTab(url, targetWindowId, interactionTracker, isCancelled) {
             const normalizedUrl = normalizeUrlForOpening(url);
             if (!normalizedUrl) {
                 throw new Error('지원하지 않는 URL 형식입니다.');
@@ -3258,12 +3261,13 @@ document.addEventListener('DOMContentLoaded', function() {
                 // A user move must protect it from cancellation cleanup.
                 interactionTracker?.watchMovement(newTab);
 
-                await waitForTabUrlAssignment(tabId, newTab);
+                await waitForTabUrlAssignment(tabId, newTab, isCancelled);
+                if (isCancelled()) return createdTab;
 
                 const currentTab = await chrome.tabs.get(tabId);
                 // The tabs API cannot distinguish a redirected URL from a new
                 // navigation into this background tab. Keep either one loaded.
-                if (!hasCommittedTabNavigation(currentTab) || !isUntouchedRunTab(
+                if (isCancelled() || !hasCommittedTabNavigation(currentTab) || !isUntouchedRunTab(
                     currentTab,
                     createdTab,
                     normalizedUrl,
@@ -3295,6 +3299,9 @@ document.addEventListener('DOMContentLoaded', function() {
                     return createdTab;
                 }
             } catch (error) {
+                // The run's caller already owns cancellation cleanup. Do not
+                // keep a stopped run waiting for duplicate-tab reconciliation.
+                if (isCancelled()) return createdTab;
                 const missingTab = /no tab with id|invalid tab id|tab id not found/i
                     .test(String(error?.message || error));
                 if (missingTab && await hasConfirmedLiveDuplicateSurvivor(createdTab?.id)) {
@@ -3391,7 +3398,8 @@ document.addEventListener('DOMContentLoaded', function() {
                 let createdTab;
                 if (UI.delayLoadingCheckbox && UI.delayLoadingCheckbox.checked) {
                     createdTab = await createAndDiscardTab(
-                        urlToOpen, state.targetWindowId, tabInteractionTracker
+                        urlToOpen, state.targetWindowId, tabInteractionTracker,
+                        () => runId !== state.currentRunId
                     );
                 } else {
                     createdTab = await chrome.tabs.create({
