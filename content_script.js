@@ -1874,6 +1874,12 @@ async function lunaToolsWriteTextToClipboard(text) {
     const DIGITAL_PERIOD_PREFIX = new RegExp(String.raw`${DIGITAL_PERIOD_SOURCE}[^\S\r\n]*당\s*$`, 'u');
     const DIGITAL_PERIOD_SUFFIX = new RegExp(String.raw`^[^\S\r\n]*[/⁄∕][^\S\r\n]*${DIGITAL_PERIOD_SOURCE}(?![\p{L}\p{M}\p{N}_])`, 'u');
     const DIGITAL_ENGLISH_PERIOD_SUFFIX = /^[^\S\r\n]*(?:[/⁄∕][^\S\r\n]*(?:s|secs?|seconds?)|per[^\S\r\n]+(?:secs?|seconds?))(?![\p{L}\p{M}\p{N}_])/iu;
+    const KOREAN_SPEED_PREFIX = /(?<![\p{L}\p{M}\p{N}_])(시속|초속)[^\S\r\n\u2028\u2029]*$/u;
+    const KOREAN_SPEED_UNIT_CODES = new Map([
+        ['시속:km', 'km/h'],
+        ['시속:mile', 'mph'],
+        ['초속:m', 'm/s']
+    ]);
     const NUMERIC_UNIT_DENOMINATOR = new RegExp(
         String.raw`^[^\S\r\n]*(?:[/⁄∕]|per\b)[^\S\r\n]*(${NUMERIC_TOKEN_PATTERN_SOURCE})`, 'iu'
     );
@@ -2556,6 +2562,11 @@ async function lunaToolsWriteTextToClipboard(text) {
                     REGEXES.NEXT_RANGE_CLOCK.lastIndex = REGEXES.TIME_EXTRACTION_PATTERN.lastIndex + rangeSeparator[0].length;
                     nextRangeClock = REGEXES.NEXT_RANGE_CLOCK.exec(inputText);
                 }
+                if (nextRangeClock) {
+                    // Keep the next clock attached even if this endpoint is
+                    // invalid. Its missing date cannot then default to today.
+                    rangeContext = { clock: nextRangeClock };
+                }
                 if ((!previousRange && COMPOUND_NUMERIC_LEFT_CONTEXT_REGEX.test(leftContext)) ||
                     (!nextRangeClock && (IMMEDIATE_TIME_RANGE_SEPARATOR.test(rightContext) ||
                         COMPOUND_NUMERIC_RIGHT_CONTEXT_REGEX.test(rightContext)))) {
@@ -2572,6 +2583,9 @@ async function lunaToolsWriteTextToClipboard(text) {
                 let year, monthIndex, day;
                 let parsedDateSuccessfully = false;
                 const hasWrittenDate = dateParts.some(Boolean);
+                const hasWrittenYear = Boolean(yearNameStr || yearDayFirstStr ||
+                    yearKoreanStr || yearYMDStr || yearMDYStr);
+                if (!hasWrittenDate && previousRange && previousRange.firstInstant === undefined) continue;
 
                 const today = new Date();
                 if (monthNameStr || dayFirstStr) {
@@ -2740,27 +2754,45 @@ async function lunaToolsWriteTextToClipboard(text) {
                 // the source timezone's current calendar. Around New Year the
                 // browser and source may already be in different years.
                 const sourceZone = resolvedIanaTimeZone || this._parseGmtOffsetMinutes(resolvedTzOffsetString);
-                const inheritedRangeDate = !hasWrittenDate && previousRange &&
-                    (previousRange.zone === sourceZone || previousRange.hasExplicitDate) ? previousRange : null;
+                const inheritedRangeDate = !hasWrittenDate ? previousRange : null;
                 const hasExplicitDate = hasWrittenDate || inheritedRangeDate?.hasExplicitDate === true;
-                if (inheritedRangeDate) {
-                    ({ year, monthIndex, day } = inheritedRangeDate);
-                } else if (!hasWrittenDate || (monthNameStr && !yearNameStr) ||
-                    (dayFirstStr && !yearDayFirstStr) || (monthKoreanStr && !yearKoreanStr) ||
-                    (part1MDYStr && !yearMDYStr)) {
-                    const currentSourceOffsetString = resolvedIanaTimeZone
-                        ? this._getOffsetStringForInstant(resolvedIanaTimeZone, today)
-                        : resolvedTzOffsetString;
-                    const currentSourceOffsetMinutes = this._parseGmtOffsetMinutes(currentSourceOffsetString);
-                    if (currentSourceOffsetMinutes === null) continue;
+                let rangeStartClockSeconds = previousRange?.sourceClockSeconds;
+                if (!hasWrittenYear) {
+                    const rangeStartInstant = previousRange?.firstInstant;
+                    const hasRangeStart = rangeStartInstant !== undefined;
+                    const usesSameZone = hasRangeStart && previousRange.zone === sourceZone;
+                    let sourceCalendar;
+                    if (usesSameZone) {
+                        // Retain the starting date as written, including 24:00.
+                        sourceCalendar = new Date(Date.UTC(previousRange.year, previousRange.monthIndex, previousRange.day));
+                    } else {
+                        // The starting instant can fall on a different calendar
+                        // day in the ending time zone. Start with that local day.
+                        const anchor = hasRangeStart ? new Date(rangeStartInstant) : today;
+                        const offsetString = resolvedIanaTimeZone
+                            ? this._getOffsetStringForInstant(resolvedIanaTimeZone, anchor)
+                            : resolvedTzOffsetString;
+                        const offset = this._parseGmtOffsetMinutes(offsetString);
+                        if (offset === null) continue;
+                        sourceCalendar = new Date(anchor.getTime() + offset * 60_000);
+                        if (hasRangeStart) {
+                            rangeStartClockSeconds = sourceCalendar.getUTCHours() * 3600 +
+                                sourceCalendar.getUTCMinutes() * 60 + sourceCalendar.getUTCSeconds();
+                        }
+                    }
 
-                    const currentSourceCalendar = new Date(today.getTime() + (currentSourceOffsetMinutes * 60 * 1000));
-                    year = currentSourceCalendar.getUTCFullYear();
+                    const anchorMonth = sourceCalendar.getUTCMonth();
+                    const anchorDay = sourceCalendar.getUTCDate();
+                    year = sourceCalendar.getUTCFullYear();
                     if (!hasWrittenDate) {
-                        monthIndex = currentSourceCalendar.getUTCMonth();
-                        day = currentSourceCalendar.getUTCDate();
-                    } else if (!this._isValidDate(year, monthIndex, day)) {
-                        continue;
+                        monthIndex = anchorMonth;
+                        day = anchorDay;
+                    } else {
+                        // An end date with no year may cross New Year even
+                        // when it explicitly specifies the month and day.
+                        if (hasRangeStart && (monthIndex < anchorMonth ||
+                            (monthIndex === anchorMonth && day < anchorDay))) year++;
+                        if (!this._isValidDate(year, monthIndex, day)) continue;
                     }
                 }
 
@@ -2775,9 +2807,8 @@ async function lunaToolsWriteTextToClipboard(text) {
                     // Judge overnight rollover using UTC instants. Wall-clock
                     // values alone give the wrong order across zones and during
                     // a repeated hour when daylight saving time ends.
-                    const earlierSameZoneClock = sourceZone === inheritedRangeDate.zone &&
-                        sourceClockSeconds < inheritedRangeDate.sourceClockSeconds;
-                    if (sameDayInstants.length === 0 && (instants.length || earlierSameZoneClock)) {
+                    const earlierLocalClock = sourceClockSeconds < rangeStartClockSeconds;
+                    if (sameDayInstants.length === 0 && (instants.length || earlierLocalClock)) {
                         calendarMs += DAY_IN_MILLISECONDS;
                         instants = resolveOnDate().filter(isAfterRangeStart);
                     } else {
@@ -3676,10 +3707,24 @@ async function lunaToolsWriteTextToClipboard(text) {
                         const unitStr = match[2];
                         const value = Utils.parseFloatLenient(valueStr);
                         if (value === null || typeof unitStr !== 'string') continue;
-                        const details = digital
-                            ? TextExtractor._extractDigitalUnit(trimmedText, match, value, unit)
-                            : { value, unitInfo: unit, originalText: originalMatchedSegment, originalUnit: unitStr.trim(),
-                                expressionEnd: match.index + match[0].length };
+                        let details;
+                        if (digital) {
+                            details = TextExtractor._extractDigitalUnit(trimmedText, match, value, unit);
+                        } else {
+                            const speedPrefix = unit.category === 'length'
+                                ? KOREAN_SPEED_PREFIX.exec(trimmedText.slice(0, match.index)) : null;
+                            const speedCode = speedPrefix && KOREAN_SPEED_UNIT_CODES.get(`${speedPrefix[1]}:${unit.names[0]}`);
+                            const unitInfo = speedPrefix
+                                ? Config.UNIT_CONVERSION_CONFIG.speed.find(candidate => candidate.names[0] === speedCode)
+                                : unit;
+                            if (!unitInfo) continue;
+                            const expressionEnd = match.index + match[0].length;
+                            details = {
+                                value, unitInfo, expressionEnd,
+                                originalText: speedPrefix ? trimmedText.slice(speedPrefix.index, expressionEnd) : originalMatchedSegment,
+                                originalUnit: speedPrefix ? speedCode : unitStr.trim()
+                            };
+                        }
                         if (details) {
                             if (digital) recordCompoundEnd(details.expressionEnd);
                             if (!rejectedNumericCandidate) foundMatches.push({

@@ -1404,36 +1404,47 @@ class TabManager {
       // A coincidentally matching URL never proves that a missing ID was
       // removed normally: the referenced survivor itself must still exist.
       let liveTab;
-      try { liveTab = await chrome.tabs.get(reference.tabId); }
-      catch (error) {
-        if (!this._isTabNotFoundError(error)) throw error;
-        throw new Error('복원된 탭이 누락되어 확인하지 못했습니다.');
-      }
-      let liveUrl = this._tryParseUrl(this._getTabUrlString(liveTab));
-      let windowTabs = tabsByWindow.get(reference.windowId) || [];
-      if (!windowTabs.some(tab => tab.id === liveTab.id &&
-          this._tryParseUrl(this._getTabUrlString(tab))?.href === liveUrl?.href &&
-          this._hasPendingTabNavigation(tab) === this._hasPendingTabNavigation(liveTab))) {
-        // Navigation may continue while verification reads other tabs. Refresh
-        // the window snapshot instead of comparing a redirect to stale URLs.
-        windowTabs = await chrome.tabs.query({ windowId: reference.windowId });
-        tabsByWindow.set(reference.windowId, windowTabs);
-        liveTab = windowTabs.find(tab => tab.id === reference.tabId);
+      let liveUrl;
+      let pendingNavigation;
+      for (let attempt = 0; ; attempt += 1) {
+        try { liveTab = await chrome.tabs.get(reference.tabId); }
+        catch (error) {
+          if (!this._isTabNotFoundError(error)) throw error;
+          throw new Error('복원된 탭이 누락되어 확인하지 못했습니다.');
+        }
         liveUrl = this._tryParseUrl(this._getTabUrlString(liveTab));
-      }
-      if (liveTab?.windowId !== reference.windowId || !liveUrl ||
-          (reference.navigationFailed === true && liveUrl.href !== reference.url)) {
-        throw new Error('복원된 탭의 창 또는 주소를 확인하지 못했습니다.');
-      }
-      // 아직 이동 중인 탭은 같은 요청 URL이더라도 각기 다른 곳으로
-      // 리디렉션될 수 있습니다. 확정된 탭끼리만 중복 여부를 검증하고,
-      // 진행 중인 탭은 이후 onUpdated 이벤트에서 다시 정리합니다.
-      const pendingNavigation = this._hasPendingTabNavigation(liveTab);
-      if (!pendingNavigation) {
+        let windowTabs = tabsByWindow.get(reference.windowId) || [];
+        if (!windowTabs.some(tab => tab.id === liveTab.id &&
+            this._tryParseUrl(this._getTabUrlString(tab))?.href === liveUrl?.href &&
+            this._hasPendingTabNavigation(tab) === this._hasPendingTabNavigation(liveTab))) {
+          // Navigation may continue while verification reads other tabs.
+          windowTabs = await chrome.tabs.query({ windowId: reference.windowId });
+          tabsByWindow.set(reference.windowId, windowTabs);
+          liveTab = windowTabs.find(tab => tab.id === reference.tabId);
+          liveUrl = this._tryParseUrl(this._getTabUrlString(liveTab));
+        }
+        if (liveTab?.windowId !== reference.windowId || !liveUrl ||
+            (reference.navigationFailed === true && liveUrl.href !== reference.url)) {
+          throw new Error('복원된 탭의 창 또는 주소를 확인하지 못했습니다.');
+        }
+
+        // A pending navigation may still redirect to a different URL.
+        pendingNavigation = this._hasPendingTabNavigation(liveTab);
+        if (pendingNavigation) break;
         const duplicates = windowTabs.filter(tab =>
           !this._hasPendingTabNavigation(tab) &&
           this._tryParseUrl(this._getTabUrlString(tab))?.href === liveUrl.href);
-        if (duplicates.length !== 1) throw new Error('같은 창의 중복 탭 정리가 완료되지 않았습니다.');
+        if (duplicates.length === 1) break;
+        if (attempt > 0 || duplicates.length === 0) {
+          throw new Error('같은 창의 중복 탭 정리가 완료되지 않았습니다.');
+        }
+
+        // A navigation can commit after the initial cleanup, while its
+        // onUpdated event is still being handled. Refresh the candidates and
+        // rerun the same cleaner once before treating the restore as failed.
+        for (const tab of duplicates) this._refreshTabCacheFromLiveTab(tab);
+        await this.checkForDuplicateAndFocusExisting(liveTab);
+        tabsByWindow.set(reference.windowId, await chrome.tabs.query({ windowId: reference.windowId }));
       }
       resolved.push({ requestedTabId: reference.tabId, tabId: liveTab.id,
         windowId: liveTab.windowId, url: liveUrl.href, pendingNavigation });
