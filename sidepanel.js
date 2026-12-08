@@ -2515,6 +2515,9 @@ document.addEventListener('DOMContentLoaded', function() {
             state.isDirty = false;
             state.loadedListName = listNameToLoad;
 
+            // Storage events may have rebuilt the dropdown while this load
+            // was pending. Keep actions on the list just applied to the editor.
+            if (UI.savedListsDropdown) UI.savedListsDropdown.value = listNameToLoad;
             updateButtonState();
             Toast.show(`'${listNameToLoad}' 목록을 불러왔습니다.`, 'info');
             if (UI.savedListsDropdown) UI.savedListsDropdown.blur();

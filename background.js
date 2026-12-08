@@ -457,6 +457,24 @@ async function getStoredExchangeRateTable() {
   }
 }
 
+async function getLegacyExchangeRate(from, to) {
+  const key = `rate_${from}_${to}`;
+  try {
+    const stored = await chrome.storage.local.get(key);
+    const cached = stored[key];
+    const rate = Number(cached?.rate);
+    const timestamp = Number(cached?.timestamp);
+    const date = typeof cached?.date === 'string' ? cached.date.trim() : '';
+    if (isPositiveFiniteNumber(rate) && isPositiveFiniteNumber(timestamp) &&
+        timestamp <= Date.now() && isValidExchangeRateDate(date)) {
+      return { rate, date, timestamp, stale: true, refreshing: false };
+    }
+  } catch (error) {
+    console.warn('LunaTools: 이전 버전의 환율 캐시를 읽지 못했습니다.', error);
+  }
+  return null;
+}
+
 function normalizeExchangeRateError(error) {
   if (error?.name === 'AbortError' || error?.name === 'TimeoutError') {
     return new Error('Request timed out.');
@@ -585,7 +603,11 @@ async function getExchangeRateForResponse(fromCurrency, toCurrency, { forceRefre
   const recentlyChecked = !!table && wasExchangeRateTableCheckedRecently(table);
   let stale = !!table && !isExchangeRateTableFresh(table);
   let refreshing = false;
-  const waitingToRetry = !forceRefresh && stale && await didExchangeRateRefreshFailRecently();
+  const waitingToRetry = !forceRefresh && (!table || stale) && await didExchangeRateRefreshFailRecently();
+  if (!table && waitingToRetry) {
+    const legacyRate = await getLegacyExchangeRate(from, to);
+    if (legacyRate) return legacyRate;
+  }
 
   // 기준일이 기대 최신일보다 뒤처졌다면 단순 백그라운드 갱신이 아니라 이번 변환에서 갱신을 기다립니다.
   // 단, 방금 확인했는데 공급처가 아직 갱신되지 않은 경우에는 15분 동안 재요청을 억제합니다.
@@ -596,7 +618,11 @@ async function getExchangeRateForResponse(fromCurrency, toCurrency, { forceRefre
       table = await fetchAndStoreExchangeRateTable();
       stale = !isExchangeRateTableFresh(table);
     } catch (error) {
-      if (!table) throw error;
+      if (!table) {
+        const legacyRate = await getLegacyExchangeRate(from, to);
+        if (legacyRate) return legacyRate;
+        throw error;
+      }
       stale = true;
     }
   } else if (stale) {
@@ -1272,9 +1298,12 @@ class TabManager {
 
           const wasAccessed = (tab) => Number.isFinite(duplicateTab.lastAccessed) &&
             Number.isFinite(tab.lastAccessed) && tab.lastAccessed > duplicateTab.lastAccessed;
+          const hasSameLayout = (tab) => (tab.groupId ?? -1) === (duplicateTab.groupId ?? -1) &&
+            (tab.splitViewId ?? -1) === (duplicateTab.splitViewId ?? -1);
           // A changed URL/window is never a duplicate of the stale snapshot.
           // Reconsider a changed selection or pin state on the next event.
           if (wasAccessed(liveDuplicate) ||
+              !hasSameLayout(liveDuplicate) ||
               Boolean(liveDuplicate.highlighted) !== Boolean(duplicateTab.highlighted) ||
               Boolean(liveKeeper.pinned) !== Boolean(tabToKeep.pinned) ||
               Boolean(liveDuplicate.pinned) !== Boolean(duplicateTab.pinned)) continue;
@@ -1290,8 +1319,6 @@ class TabManager {
           // Groups and Split View do not preserve duplicates, but changes made
           // while a deletion is being prepared still invalidate that snapshot.
           const expectedHighlighted = Boolean(liveDuplicate.highlighted);
-          const expectedGroupId = liveDuplicate.groupId ?? -1;
-          const expectedSplitViewId = liveDuplicate.splitViewId ?? -1;
           [liveKeeper, liveDuplicate] = await Promise.all([
             chrome.tabs.get(tabToKeep.id), chrome.tabs.get(duplicateTab.id)
           ]);
@@ -1308,8 +1335,7 @@ class TabManager {
             Boolean(liveDuplicate.pinned) === Boolean(duplicateTab.pinned) &&
             liveDuplicate.active === false &&
             Boolean(liveDuplicate.highlighted) === expectedHighlighted &&
-            (liveDuplicate.groupId ?? -1) === expectedGroupId &&
-            (liveDuplicate.splitViewId ?? -1) === expectedSplitViewId &&
+            hasSameLayout(liveDuplicate) &&
             !wasAccessed(liveDuplicate);
           if (!removalStateIsSafe) continue;
 

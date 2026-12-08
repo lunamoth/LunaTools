@@ -1159,13 +1159,18 @@
             });
         }
 
-        #handleViewportChange() {
+        #handleViewportChange(event) {
             // Capture also sees scrolling inside ordinary page containers.
             // Only unfinished hit testing is cancelled: scrolling during a
             // live drag or an already-confirmed delayed-open queue stays valid.
-            if (this.#pendingActionTask && !this.#pendingActionTask.actionStarted) {
-                this.#resetState();
-            }
+            const task = this.#pendingActionTask;
+            if (!task || task.actionStarted) return;
+            // Auto-scroll can change scrollY before mouseup and dispatch its
+            // scroll event afterward. The released rectangle already uses
+            // those coordinates. Nested scrolls still invalidate hit testing.
+            if (event?.type === 'scroll' && (event.target === document || event.target === window) &&
+                this.#isLinkScanTaskUsable(task)) return;
+            this.#resetState();
         }
 
         #handleWheel(e) {

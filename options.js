@@ -233,19 +233,19 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     });
 
-    const setDataControlsDisabled = (disabled) => {
+    const setDataControlsDisabled = (disabled, { freezeSiteFields = false } = {}) => {
         if (saveButton) saveButton.disabled = disabled || !loadedSiteSettings;
         if (backupButton) backupButton.disabled = disabled;
         if (restoreButton) restoreButton.disabled = disabled;
-        if (!loadedSiteSettings || !disabled) {
+        if (freezeSiteFields || !loadedSiteSettings || !disabled) {
             for (const key of SYNC_KEYS) siteFields[key].disabled = disabled;
         }
     };
 
-    const beginDataOperation = () => {
+    const beginDataOperation = (options) => {
         if (dataOperationInProgress) return false;
         dataOperationInProgress = true;
-        setDataControlsDisabled(true);
+        setDataControlsDisabled(true, options);
         return true;
     };
 
@@ -973,7 +973,9 @@ document.addEventListener('DOMContentLoaded', () => {
             return;
         }
 
-        if (!beginDataOperation()) {
+        // A successful restore reloads the page. Prevent drafts from being
+        // entered after the restore starts and silently lost on that reload.
+        if (!beginDataOperation({ freezeSiteFields: true })) {
             showStatus('다른 데이터 작업이 진행 중입니다.', true);
             if (restoreFileInput) restoreFileInput.value = '';
             return;

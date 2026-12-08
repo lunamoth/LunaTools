@@ -221,8 +221,10 @@ async function lunaToolsWriteTextToClipboard(text) {
 
   function getExplicitRulePort(entry, hasHttpScheme) {
     const withoutScheme = hasHttpScheme ? entry.replace(/^https?:\/\//i, '') : entry;
-    const authority = withoutScheme.split(/[/?#]/u, 1)[0];
-    const portMatch = authority.match(/:(\d{1,5})$/u);
+    const authority = withoutScheme.split(/[/\\?#]/u, 1)[0];
+    // URL accepts leading zeros and omits an explicit default port. The
+    // parsed URL already validated the port value before we reach this helper.
+    const portMatch = authority.match(/:(\d+)$/u);
     return portMatch ? String(Number(portMatch[1])) : '';
   }
 
@@ -1158,8 +1160,9 @@ async function lunaToolsWriteTextToClipboard(text) {
 
         const isUsableRelElement = (element) => {
           if (element.tagName === 'LINK') return true;
-          if (element.offsetParent) return true;
-          return element.getClientRects?.().length > 0;
+          if (element.hidden || !element.getClientRects?.().length) return false;
+          // visibility:hidden leaves both offsetParent and client rects intact.
+          return window.getComputedStyle(element).visibility === 'visible';
         };
 
         for (const link of links) {
@@ -1315,7 +1318,8 @@ async function lunaToolsWriteTextToClipboard(text) {
       _determineTargetUrl(currentUrl, direction) {
         const urlPatternInfo = this.urlPageFinder.findPagePattern(currentUrl);
         if (urlPatternInfo) {
-          return this.urlPageFinder.generateNewUrl(currentUrl, urlPatternInfo, direction);
+          const targetUrl = this.urlPageFinder.generateNewUrl(currentUrl, urlPatternInfo, direction);
+          if (targetUrl !== currentUrl) return targetUrl;
         }
         const domLinks = this.domLinkFinder.findNavigationLinks();
         if (direction > 0 && domLinks.nextUrl) return domLinks.nextUrl;
@@ -1393,7 +1397,9 @@ async function lunaToolsWriteTextToClipboard(text) {
 
       const isPlayableAndVisible = (v) => {
         const isReady = v.readyState > 0;
-        const isVisible = v.offsetHeight > 0 && v.offsetWidth > 0 && getComputedStyle(v).visibility !== 'hidden' && getComputedStyle(v).display !== 'none';
+        const style = getComputedStyle(v);
+        const isVisible = v.offsetHeight > 0 && v.offsetWidth > 0 &&
+          style.visibility === 'visible' && style.display !== 'none' && style.opacity !== '0';
         return isReady && hasPlayableSource(v) && isVisible;
       }
 
@@ -1428,13 +1434,11 @@ async function lunaToolsWriteTextToClipboard(text) {
           return null;
       }
 
-      candidateVideos.sort((a, b) => scoreVideo(b) - scoreVideo(a));
-
-      if (candidateVideos.length > 0) {
-        return candidateVideos[0];
-      }
-
-      return null;
+      // A large paused video can otherwise outscore the video actually playing.
+      const playingVideos = candidateVideos.filter(video => !video.paused && !video.ended);
+      const prioritizedVideos = playingVideos.length > 0 ? playingVideos : candidateVideos;
+      prioritizedVideos.sort((a, b) => scoreVideo(b) - scoreVideo(a));
+      return prioritizedVideos[0];
     }
 
     _captureVideoState(videoElement) {
@@ -2537,7 +2541,10 @@ async function lunaToolsWriteTextToClipboard(text) {
                 let originalMatch = match[0];
                 let dateParts = match.slice(1, -6);
                 let [koreanAmPmStr, hourStr, minuteStr, secondStr, ampmStr, tzStr] = match.slice(-6);
-                if (!dateParts.some(Boolean)) {
+                if (previousRange?.sharedTrailingDate) {
+                    originalMatch += previousRange.sharedTrailingDate;
+                    REGEXES.TIME_EXTRACTION_PATTERN.lastIndex += previousRange.sharedTrailingDate.length;
+                } else if (!dateParts.some(Boolean)) {
                     const tail = inputText.slice(REGEXES.TIME_EXTRACTION_PATTERN.lastIndex);
                     const trailingDate = this._readDateAfterClock(tail);
                     if (trailingDate) {
@@ -2566,6 +2573,18 @@ async function lunaToolsWriteTextToClipboard(text) {
                     // Keep the next clock attached even if this endpoint is
                     // invalid. Its missing date cannot then default to today.
                     rangeContext = { clock: nextRangeClock };
+                    // "10 UTC - 12 UTC on July 22" dates the entire range.
+                    // Pass the date forward as inherited so midnight rollover
+                    // is still resolved against the actual first instant.
+                    if (!previousRange && !dateParts.some(Boolean) &&
+                        !nextRangeClock.slice(1, -6).some(Boolean)) {
+                        const rangeTail = inputText.slice(nextRangeClock.index + nextRangeClock[0].length);
+                        const trailingDate = this._readDateAfterClock(rangeTail);
+                        if (trailingDate) {
+                            dateParts = trailingDate.slice(1);
+                            rangeContext.sharedTrailingDate = trailingDate[0];
+                        }
+                    }
                 }
                 if ((!previousRange && COMPOUND_NUMERIC_LEFT_CONTEXT_REGEX.test(leftContext)) ||
                     (!nextRangeClock && (IMMEDIATE_TIME_RANGE_SEPARATOR.test(rightContext) ||
@@ -2819,7 +2838,7 @@ async function lunaToolsWriteTextToClipboard(text) {
                 if (nextRangeClock) {
                     const calendar = new Date(calendarMs);
                     rangeContext = {
-                        clock: nextRangeClock,
+                        ...rangeContext,
                         zone: sourceZone,
                         year: calendar.getUTCFullYear(),
                         monthIndex: calendar.getUTCMonth(),
