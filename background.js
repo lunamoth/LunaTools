@@ -40,6 +40,7 @@ const IPV6_HOSTNAME_REGEX = /^\[[0-9a-f:.]+\]$/i;
 const RECONCILE_TAB_REFERENCES_ACTION = 'reconcileTabReferences';
 const DUPLICATE_TAB_REMOVED_ACTION = 'duplicateTabRemoved';
 const MAX_RECONCILE_TAB_REFERENCES = 300;
+const TAB_CLOSE_RESPONSE_TIMEOUT_MS = 10000;
 
 let exchangeRateRefreshPromise = null;
 let lastExchangeRateRefreshFailure;
@@ -1339,7 +1340,20 @@ class TabManager {
             !wasAccessed(liveDuplicate);
           if (!removalStateIsSafe) continue;
 
-          await chrome.tabs.remove(liveDuplicate.id);
+          let closeTimeout;
+          try {
+            const removed = await Promise.race([
+              chrome.tabs.remove(liveDuplicate.id).then(() => true),
+              new Promise(resolve => {
+                closeTimeout = setTimeout(() => resolve(false), TAB_CLOSE_RESPONSE_TIMEOUT_MS);
+              })
+            ]);
+            // A page's leave confirmation can keep Chrome's removal response pending.
+            // Release the URL queue and leave the cache and result notification alone.
+            if (!removed) return;
+          } finally {
+            clearTimeout(closeTimeout);
+          }
           this._removeUrlFromCache(liveDuplicate.id);
           this._forgetTabCreationOrder(liveDuplicate.id);
           // Report a completed common-cleaner operation, never an intention to

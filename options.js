@@ -756,10 +756,12 @@ document.addEventListener('DOMContentLoaded', () => {
                     database.transaction('journal', 'readwrite', { durability: 'strict' });
                 const journal = transaction.objectStore('journal');
                 const request = reading ? journal.get(key) :
-                    record === null ? journal.delete('active') : journal.put(record, 'active');
+                    record === null ? journal.delete('active') : journal.put(record, key);
                 if (record === null) {
                     journal.delete('pending');
-                } else if (!reading) {
+                    journal.delete('committed');
+                } else if (!reading && key === 'active') {
+                    journal.delete('committed');
                     journal.put({
                         journalId: record.id,
                         keys: [...new Set([...record.previouslyPending, ...record.localKeys])]
@@ -798,18 +800,24 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         const { localKeys, syncKeys, desiredLocal, desiredSync, previousLocal, previouslyPending } = journal;
-        const currentLocal = await chrome.storage.local.get(localKeys);
-        const currentSync = await chrome.storage.sync.get(syncKeys);
-        const matchesRestoredValues = (keys, current, desired) => keys.every(key => {
-            const defaultValue = getEmptyStorageValue(key);
-            return sameStorageValue(hasOwn(current, key) ? current[key] : defaultValue,
-                hasOwn(desired, key) ? desired[key] : defaultValue);
-        });
-        const committed = matchesRestoredValues(localKeys, currentLocal, desiredLocal) &&
-            matchesRestoredValues(syncKeys, currentSync, desiredSync);
+        // A later sync from another device can differ from the backup even
+        // though both writes had already completed before the page closed.
+        let committed = await accessRestoreJournal(undefined, 'committed') === journal.id;
         if (!committed) {
-            await replaceKnownStorageKeys(chrome.storage.local, localKeys, previousLocal, currentLocal);
-        } else if (localKeys.includes(STORAGE_KEYS.SESSIONS)) {
+            const currentLocal = await chrome.storage.local.get(localKeys);
+            const currentSync = await chrome.storage.sync.get(syncKeys);
+            const matchesRestoredValues = (keys, current, desired) => keys.every(key => {
+                const defaultValue = getEmptyStorageValue(key);
+                return sameStorageValue(hasOwn(current, key) ? current[key] : defaultValue,
+                    hasOwn(desired, key) ? desired[key] : defaultValue);
+            });
+            committed = matchesRestoredValues(localKeys, currentLocal, desiredLocal) &&
+                matchesRestoredValues(syncKeys, currentSync, desiredSync);
+            if (!committed) {
+                await replaceKnownStorageKeys(chrome.storage.local, localKeys, previousLocal, currentLocal);
+            }
+        }
+        if (committed && localKeys.includes(STORAGE_KEYS.SESSIONS)) {
             await chrome.storage.session.remove(SESSION_RESTORE_PENDING_KEY);
         }
         await finishRestoreJournal(committed
@@ -995,6 +1003,7 @@ document.addEventListener('DOMContentLoaded', () => {
             let reloadScheduled = false;
             let rollbackAttempted = false;
             let rollbackSucceeded = false;
+            let restoreWritesCommitted = false;
             try {
                 const backupData = normalizeBackupData(JSON.parse(e.target.result));
 
@@ -1028,8 +1037,8 @@ document.addEventListener('DOMContentLoaded', () => {
                     const localKeys = backupData.localKeysToReplace;
                     const syncKeys = backupData.syncKeysToReplace;
                     const previouslyPending = await readPendingLocalRestoreKeys({ includeLegacySession: false });
-                    if (localKeys.length) {
-                        const journalId = crypto.randomUUID();
+                    const journalId = localKeys.length ? crypto.randomUUID() : null;
+                    if (journalId) {
                         await accessRestoreJournal({
                             id: journalId, localKeys, syncKeys, previouslyPending,
                             previousLocal: Object.fromEntries(localKeys
@@ -1038,7 +1047,6 @@ document.addEventListener('DOMContentLoaded', () => {
                         });
                     }
                     let localResult;
-                    let committed = false;
                     try {
                         localResult = await replaceKnownStorageKeys(
                             chrome.storage.local, localKeys, backupData.local, localSnapshot
@@ -1053,7 +1061,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         const syncResult = await replaceKnownStorageKeys(
                             chrome.storage.sync, syncKeys, backupData.sync, syncSnapshot
                         );
-                        committed = true;
+                        restoreWritesCommitted = true;
                         return {
                             retainedDefaults: localResult.retainedDefaults || syncResult.retainedDefaults
                         };
@@ -1075,8 +1083,14 @@ document.addEventListener('DOMContentLoaded', () => {
                         // A rejected initial atomic write leaves old data intact.
                         // Clear only the keys committed by this restore; successful
                         // rollback must not clear an earlier unresolved transaction.
-                        if (localKeys.length) {
-                            if (committed) {
+                        if (journalId) {
+                            if (restoreWritesCommitted) {
+                                try {
+                                    await accessRestoreJournal(journalId, 'committed');
+                                } catch (journalError) {
+                                    // Try to finish even if this extra record could not be written.
+                                    console.warn('LunaTools: 복원 완료 기록을 저장하지 못했습니다.', journalError);
+                                }
                                 if (localKeys.includes(STORAGE_KEYS.SESSIONS)) {
                                     await chrome.storage.session.remove(SESSION_RESTORE_PENDING_KEY);
                                 }
@@ -1101,7 +1115,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
             } catch (error) {
                 console.error('Restore failed:', error);
-                if (rollbackAttempted) {
+                if (restoreWritesCommitted) {
+                    showStatus(`데이터는 적용했지만 복원 기록을 정리하지 못했습니다: ${error.message} 옵션 페이지를 다시 열어 확인해주세요.`, true);
+                } else if (rollbackAttempted) {
                     if (rollbackSucceeded) {
                         showStatus(`복원 실패: ${error.message} 기존 데이터는 복구되었습니다.`, true);
                     } else {

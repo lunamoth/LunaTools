@@ -1874,9 +1874,9 @@ async function lunaToolsWriteTextToClipboard(text) {
     const UNSIGNED_NUMERIC_TOKEN_PATTERN_SOURCE = String.raw`(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d*)?|\.\d+)(?:[eE][+\-\u2212\uFE63\uFF0D]?\d+)?`;
     const NUMERIC_TOKEN_PATTERN_SOURCE = String.raw`[+\-\u2212\uFE63\uFF0D]?${UNSIGNED_NUMERIC_TOKEN_PATTERN_SOURCE}`;
     const NUMERIC_TOKEN_START_BOUNDARY_SOURCE = String.raw`(?<![\d.,eE+\-\u2212\uFE63\uFF0D/×xX±∓\u2010-\u2015~～])`;
-    const DIGITAL_PERIOD_SOURCE = String.raw`(?:(?<amount>${NUMERIC_TOKEN_PATTERN_SOURCE})[^\S\r\n]*)?(?<unit>밀리초|초|분|시간)`;
-    const DIGITAL_PERIOD_PREFIX = new RegExp(String.raw`${DIGITAL_PERIOD_SOURCE}[^\S\r\n]*당\s*$`, 'u');
-    const DIGITAL_PERIOD_SUFFIX = new RegExp(String.raw`^[^\S\r\n]*[/⁄∕][^\S\r\n]*${DIGITAL_PERIOD_SOURCE}(?![\p{L}\p{M}\p{N}_])`, 'u');
+    const DIGITAL_PERIOD_SOURCE = String.raw`(?:(?<amount>${NUMERIC_TOKEN_PATTERN_SOURCE})[^\S\r\n\u2028\u2029]*)?(?<unit>밀리초|ms|초|분|시간)`;
+    const DIGITAL_PERIOD_PREFIX = new RegExp(String.raw`${DIGITAL_PERIOD_SOURCE}[^\S\r\n\u2028\u2029]*당[^\S\r\n\u2028\u2029]*$`, 'u');
+    const DIGITAL_PERIOD_SUFFIX = new RegExp(String.raw`^[^\S\r\n\u2028\u2029]*[/⁄∕][^\S\r\n\u2028\u2029]*${DIGITAL_PERIOD_SOURCE}(?![\p{L}\p{M}\p{N}_])`, 'u');
     const DIGITAL_ENGLISH_PERIOD_SUFFIX = /^[^\S\r\n]*(?:[/⁄∕][^\S\r\n]*(?:s|secs?|seconds?)|per[^\S\r\n]+(?:secs?|seconds?))(?![\p{L}\p{M}\p{N}_])/iu;
     const KOREAN_SPEED_PREFIX = /(?<![\p{L}\p{M}\p{N}_])(시속|초속)[^\S\r\n\u2028\u2029]*$/u;
     const KOREAN_SPEED_UNIT_CODES = new Map([
@@ -2023,7 +2023,7 @@ async function lunaToolsWriteTextToClipboard(text) {
     const TIME_ZONE_SOURCE = String.raw`${UTC_OFFSET_SOURCE}|${ZONE_ABBREVIATIONS}|\b(?:Pacific|Mountain|Central|Eastern|Atlantic|Alaska|Hawaii|Greenwich Mean|Coordinated Universal)(?: Standard| Daylight| European)? Time\b`;
     const CLOCK_AM_PM_SOURCE = String.raw`a\.?m\.?|p\.?m\.?`;
     const JOINED_TIME_RANGE_SEPARATOR_SOURCE = String.raw`[-\u2212\uFE63\uFF0D](?=(?:(?:오전|오후)\s*)?\d{1,2}(?::\d{2}){0,2}(?:\s*(?:${CLOCK_AM_PM_SOURCE}))?\s+(?:${TIME_ZONE_SOURCE})(?![\p{L}\p{M}\p{N}\p{Pc}]))`;
-    const TIME_RANGE_SEPARATOR = /^[^\S\r\n\u2028\u2029]*[-\u2212\uFE63\uFF0D\u2010-\u2015~～][^\S\r\n\u2028\u2029]*/u;
+    const TIME_RANGE_SEPARATOR = /^(?:[^\S\r\n\u2028\u2029]*[-\u2212\uFE63\uFF0D\u2010-\u2015~～][^\S\r\n\u2028\u2029]*|[^\S\r\n\u2028\u2029]+to[^\S\r\n\u2028\u2029]+)/iu;
     // A dash joined to a time zone must either begin a complete time range
     // or be consumed as part of a numeric UTC/GMT offset.
     const IMMEDIATE_TIME_RANGE_SEPARATOR_SOURCE = String.raw`(?:[\u2010-\u2015~～]|[-\u2212\uFE63\uFF0D](?=[^\S\r\n\u2028\u2029])|${JOINED_TIME_RANGE_SEPARATOR_SOURCE})`;
@@ -2527,6 +2527,12 @@ async function lunaToolsWriteTextToClipboard(text) {
             return REGEXES.DATE_AFTER_CLOCK.exec(between.groups.calendar);
         },
 
+        _isBarePintClock(match, hasDate) {
+            const [koreanAmPm, , minute, , amPm, zone] = match.slice(-6);
+            return zone.toUpperCase() === 'PT' && zone !== 'PT' &&
+                !(hasDate || koreanAmPm || minute || amPm);
+        },
+
         parse: function(inputText) {
             const results = [];
             let rangeContext = null;
@@ -2586,6 +2592,14 @@ async function lunaToolsWriteTextToClipboard(text) {
                         }
                     }
                 }
+                const hasWrittenDate = dateParts.some(Boolean);
+                // A bare lowercase pt with no clock or date context is a pint.
+                // Keep lowercase timezone spellings in explicitly timed ranges.
+                if (previousRange?.firstInstant === undefined && this._isBarePintClock(match, hasWrittenDate) &&
+                    (!nextRangeClock || this._isBarePintClock(nextRangeClock, nextRangeClock.slice(1, -6).some(Boolean)))) {
+                    rangeContext = null;
+                    continue;
+                }
                 if ((!previousRange && COMPOUND_NUMERIC_LEFT_CONTEXT_REGEX.test(leftContext)) ||
                     (!nextRangeClock && (IMMEDIATE_TIME_RANGE_SEPARATOR.test(rightContext) ||
                         COMPOUND_NUMERIC_RIGHT_CONTEXT_REGEX.test(rightContext)))) {
@@ -2601,7 +2615,6 @@ async function lunaToolsWriteTextToClipboard(text) {
 
                 let year, monthIndex, day;
                 let parsedDateSuccessfully = false;
-                const hasWrittenDate = dateParts.some(Boolean);
                 const hasWrittenYear = Boolean(yearNameStr || yearDayFirstStr ||
                     yearKoreanStr || yearYMDStr || yearMDYStr);
                 if (!hasWrittenDate && previousRange && previousRange.firstInstant === undefined) continue;
@@ -2851,6 +2864,8 @@ async function lunaToolsWriteTextToClipboard(text) {
                 for (const { instant, offset } of instants) {
                     results.push({
                         date: new Date(instant),
+                        start: match.index,
+                        end: match.index + match[0].length,
                         originalText: instants.length > 1
                             ? `${originalMatch.trim()} (${offset.replace(/^GMT/, 'UTC')}, 중복 시각)`
                             : originalMatch.trim(),
@@ -3588,7 +3603,7 @@ async function lunaToolsWriteTextToClipboard(text) {
             const duration = amount === undefined ? 1 : Utils.parseFloatLenient(amount);
             if (duration === null || duration <= 0) return null;
             if (unit === '초') return duration;
-            if (unit === '밀리초') return duration / 1000;
+            if (unit === '밀리초' || unit === 'ms') return duration / 1000;
             return null;
         },
         _extractDigitalUnit: function(text, match, value, unit) {
@@ -3619,12 +3634,12 @@ async function lunaToolsWriteTextToClipboard(text) {
                     // 끊긴 숫자, 범위 또는 복합 시간에서 마지막 숫자만 분모로 사용하지 않습니다.
                     if ((!amount && /[\p{L}\p{M}\p{N}_]$/u.test(left)) ||
                         /\d[.,]?$/u.test(left) ||
-                        /\d[^\S\r\n]*(?:시간|분|초)[^\S\r\n]*(?:[–—~～-][^\S\r\n]*)?$/u.test(left)) return null;
+                        /\d[^\S\r\n]*(?:시간|분|초|ms)[^\S\r\n]*(?:[–—~～-][^\S\r\n]*)?$/u.test(left)) return null;
                     if (amount && TextExtractor._isCompoundNumericCandidate(text, {
                         amountText: amount, startOffset: prefix.index, endOffset: prefix.index + amount.length
                     })) return null;
                 }
-                if (slashPeriod && /^[^\S\r\n]*\d+(?:\.\d+)?[^\S\r\n]*(?:밀리초|초|분|시간)/u.test(remainder)) return null;
+                if (slashPeriod && /^[^\S\r\n]*\d+(?:\.\d+)?[^\S\r\n]*(?:밀리초|ms|초|분|시간)/u.test(remainder)) return null;
 
                 if (unit.category === 'digital_storage') {
                     const factor = (unit.per_second.factor ?? unit.factor) / seconds;
@@ -3658,7 +3673,7 @@ async function lunaToolsWriteTextToClipboard(text) {
                 compoundExpressions.add(expressionEnd);
                 compoundRightRanges.push([expressionEnd, expressionEnd + right[0].length]);
             };
-            const shouldIgnoreCurrencyOverlap = (match) => ignoredRanges.some(range =>
+            const isWithinIgnoredRange = (match) => ignoredRanges.some(range =>
                 match.index >= range.start && match.index + match[0].length <= range.end
             );
 
@@ -3681,7 +3696,7 @@ async function lunaToolsWriteTextToClipboard(text) {
                         const digital = unit.category === 'digital_storage' || unit.category === 'data_rate';
                         // Record an operator after a complete physical unit even
                         // if the amount on its left was already rejected.
-                        if (!digital && !shouldIgnoreCurrencyOverlap(match)) {
+                        if (!digital && !isWithinIgnoredRange(match)) {
                             recordCompoundEnd(match.index + match[0].length);
                         }
                         // A rejected amount such as "USD 1M ± 2M" must not
@@ -3707,7 +3722,7 @@ async function lunaToolsWriteTextToClipboard(text) {
                             continue;
                         }
 
-                        if (shouldIgnoreCurrencyOverlap(match)) {
+                        if (isWithinIgnoredRange(match)) {
                             continue;
                         }
 
@@ -3762,7 +3777,7 @@ async function lunaToolsWriteTextToClipboard(text) {
 
             const plainOzInputMatch = REGEXES.PLAIN_OZ_REGEX.exec(trimmedText);
             if (plainOzInputMatch) {
-                 if (!shouldIgnoreCurrencyOverlap(plainOzInputMatch)) {
+                 if (!isWithinIgnoredRange(plainOzInputMatch)) {
                     const valueFromPlainOz = Utils.parseFloatLenient(plainOzInputMatch[1]);
                     const matchedMassOz = foundMatches.find(m =>
                         m.value === valueFromPlainOz && m.unitInfo.category === 'mass' &&
@@ -4396,8 +4411,7 @@ async function lunaToolsWriteTextToClipboard(text) {
                 };
             }
         },
-        processTimeConversion: function(selectedText) {
-            const parsedTimes = TimeDateParser.parse(selectedText);
+        processTimeConversion: function(parsedTimes) {
             if (!parsedTimes || parsedTimes.length === 0) return null;
             const conversionDataObjects = [];
             for (const timeInfo of parsedTimes) {
@@ -4429,13 +4443,17 @@ async function lunaToolsWriteTextToClipboard(text) {
                 }
             }
 
-            const unitConversionOutcome = Converter.processUnitConversion(selectedText, currencyUnitRangesToIgnore);
+            const parsedTimes = TimeDateParser.parse(selectedText.trim());
+            // An accepted clock such as "10 PT" must not also be converted as pints.
+            const unitConversionOutcome = Converter.processUnitConversion(selectedText, [
+                ...currencyUnitRangesToIgnore, ...parsedTimes
+            ]);
             if (unitConversionOutcome && unitConversionOutcome.results && unitConversionOutcome.results.length > 0) {
                 conversionAttempted = true;
                 resultsArray.push(...unitConversionOutcome.results);
             }
 
-            const timeConversionOutcome = Converter.processTimeConversion(selectedText);
+            const timeConversionOutcome = Converter.processTimeConversion(parsedTimes);
             if (timeConversionOutcome && timeConversionOutcome.results && timeConversionOutcome.results.length > 0) {
                 conversionAttempted = true;
                 resultsArray.push(...timeConversionOutcome.results);

@@ -6,6 +6,7 @@ document.addEventListener('DOMContentLoaded', function() {
     const SESSION_RESTORE_PENDING_KEY = 'lunatools-session-restore-pending';
     const LOCAL_RESTORE_PENDING_KEY = 'lunatools-local-restore-pending';
     const LOCAL_RESTORE_SETTLED_MESSAGE = 'lunaToolsLocalRestoreSettled';
+    const TAB_CLOSE_RESPONSE_TIMEOUT_MS = 10000;
     const runWithLocalDataStorageLock = async (operation, { requireLock = false } = {}) => {
         const lockManager = globalThis.navigator?.locks;
         if (!lockManager || typeof lockManager.request !== 'function') {
@@ -70,6 +71,20 @@ document.addEventListener('DOMContentLoaded', function() {
         await assertLocalRestoreSettled('sessions');
         const pending = await chrome.storage.session.get(SESSION_RESTORE_PENDING_KEY);
         if (pending[SESSION_RESTORE_PENDING_KEY]) throw new Error(SESSION_RESTORE_UNRESOLVED_MESSAGE);
+    };
+
+    const removeTabWithTimeout = async (tabId) => {
+        let closeTimeout;
+        try {
+            return await Promise.race([
+                chrome.tabs.remove(tabId).then(() => true),
+                new Promise(resolve => {
+                    closeTimeout = setTimeout(() => resolve(false), TAB_CLOSE_RESPONSE_TIMEOUT_MS);
+                })
+            ]);
+        } finally {
+            clearTimeout(closeTimeout);
+        }
     };
 
     const createDownloadInterruptedError = (reason) => new Error(
@@ -3341,7 +3356,9 @@ document.addEventListener('DOMContentLoaded', function() {
                     interactionTracker
                 )) return;
 
-                await chrome.tabs.remove(createdTab.id);
+                if (!(await removeTabWithTimeout(createdTab.id))) {
+                    console.warn('LunaTools: 종료된 URL 실행의 탭 닫기를 확인하지 못했습니다.', createdTab.id);
+                }
             } catch (error) {
                 const message = error instanceof Error ? error.message : String(error);
                 if (!/No tab with id|Invalid tab ID/i.test(message)) {
@@ -4101,6 +4118,7 @@ document.addEventListener('DOMContentLoaded', function() {
             SESSION_TABS_CHANGED_DURING_CONFIRM: '⚠️ 확인하는 동안 탭 구성이 변경되어 저장·닫기를 중단했습니다. 현재 상태를 확인한 뒤 다시 시도해주세요.',
             SESSION_SAVED_AND_TABS_CLOSED: (name, count) => `✅ '${escapeHtml(name)}'으로 저장하고 ${count}개의 탭을 닫았습니다.`,
             SESSION_SAVED_TABS_CLOSE_FAILED: (name) => `⚠️ 탭 닫기 실패. '${escapeHtml(name)}' 세션은 저장되었습니다.`,
+            SESSION_SAVED_TABS_CLOSE_TIMEOUT: (name, closed) => `⚠️ '${escapeHtml(name)}' 세션을 저장했고 ${closed}개 탭이 닫혔습니다. Chrome의 닫기 응답이 지연되어 이후 닫기를 중단했습니다.`,
             SESSION_SAVED_TABS_PARTIALLY_CLOSED: (name, closed, remaining) => `⚠️ '${escapeHtml(name)}' 세션은 저장했습니다. ${closed}개 탭을 닫았고 ${remaining}개는 Split View·공유 탭 그룹 보호, 상태 변경 또는 닫기 오류로 남아 있습니다.`,
             createDuplicateNameWarning: (name) => `⚠️ 중복된 이름입니다. '${name}'(으)로 저장합니다.`,
             createSessionUpdatedMessage: (name) => `🔄 '${escapeHtml(name)}' 세션을 업데이트했습니다.`,
@@ -5467,6 +5485,7 @@ document.addEventListener('DOMContentLoaded', function() {
 
         } catch (error) {
           let rollbackFailureCount = 0;
+          let rollbackCloseTimedOut = false;
           let preservedChangedTabCount = 0;
           let focusedWindowId = null;
 
@@ -5479,7 +5498,7 @@ document.addEventListener('DOMContentLoaded', function() {
           // 창 전체를 닫으면 복원 도중 사용자가 그 창에 추가하거나 이동한 탭까지
           // 함께 사라질 수 있습니다. 이번 복원에서 만든 탭만, 사용 흔적과 구조가 그대로일 때만 정리합니다.
           const processedRollbackTabIds = new Set();
-          while (true) {
+          while (!rollbackCloseTimedOut) {
             // onReplaced can fire while an awaited rollback API call is pending.
             // Re-read the ownership map after every pass so a newly assigned tab
             // ID cannot escape cleanup merely because the first pass snapshotted
@@ -5560,7 +5579,11 @@ document.addEventListener('DOMContentLoaded', function() {
                   continue;
                 }
 
-                await chrome.tabs.remove(ownedTabId);
+                if (!(await removeTabWithTimeout(ownedTabId))) {
+                  rollbackFailureCount += 1;
+                  rollbackCloseTimedOut = true;
+                  break;
+                }
                 if (restoreOwnedTabsById.get(ownedTabId) === restoreTab) {
                   restoreOwnedTabsById.delete(ownedTabId);
                 }
@@ -5589,6 +5612,9 @@ document.addEventListener('DOMContentLoaded', function() {
           let rollbackStatus = rollbackFailureCount === 0
             ? ' 변경되지 않은 복원 탭은 모두 정리했습니다.'
             : ` 복원 탭 중 ${rollbackFailureCount}개를 정리하지 못했습니다.`;
+          if (rollbackCloseTimedOut) {
+            rollbackStatus += ' Chrome의 닫기 응답이 지연되어 이후 자동 정리를 중단했습니다.';
+          }
           if (preservedChangedTabCount > 0) {
             rollbackStatus += ` 상태 변경·사용자 조작이 확인된 복원 탭 ${preservedChangedTabCount}개는 보존했습니다.`;
           }
@@ -5894,7 +5920,13 @@ document.addEventListener('DOMContentLoaded', function() {
                         continue;
                       }
 
-                      await chrome.tabs.remove(candidate.id);
+                      if (!(await removeTabWithTimeout(candidate.id))) {
+                        // Chrome can still be waiting for a page's leave confirmation.
+                        // Stop this batch without counting an unconfirmed close or holding the storage lock.
+                        showToast(CONSTANTS.MESSAGES.SESSION_SAVED_TABS_CLOSE_TIMEOUT(name, closedCount) +
+                          CONSTANTS.MESSAGES.createSnapshotNotice(snapshot), CONSTANTS.UI.TOAST_DURATION * 2);
+                        return;
+                      }
                       closedSnapshotIndices.push(candidate.index);
                       closedSnapshotIndicesByWindow.set(candidate.windowId, closedSnapshotIndices);
                       closedCount++;
