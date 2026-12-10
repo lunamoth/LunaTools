@@ -48,14 +48,20 @@ function lunaToolsIsProtectedInputEvent(event, { includeControls = false, includ
 
 // Web Components가 미디어를 open/closed Shadow DOM 안에 숨겨도 PiP/영상 회전과
 // 후속 미디어 기능이 같은 기준으로 실제 요소를 찾을 수 있게 합니다.
+const lunaToolsStandardShadowHosts = new Set([
+  'article', 'aside', 'blockquote', 'body', 'div', 'footer', 'h1', 'h2', 'h3',
+  'h4', 'h5', 'h6', 'header', 'main', 'nav', 'p', 'section', 'span'
+]);
 function lunaToolsGetAccessibleShadowRoot(element) {
   if (!(element instanceof HTMLElement)) return null;
   if (element.shadowRoot) return element.shadowRoot;
 
-  // Closed roots are most commonly hosted by Web Components. Avoid a costly
-  // extension-API bridge call for every ordinary element on very large pages.
+  // attachShadow() also supports ordinary HTML hosts such as div and span.
+  // Limit bridge calls to possible hosts (including custom elements) rather
+  // than excluding closed players embedded in ordinary HTML containers.
   const localName = String(element.localName || '');
-  if (!localName.includes('-') && !element.hasAttribute('is')) return null;
+  if (!localName.includes('-') && !element.hasAttribute('is') &&
+      !lunaToolsStandardShadowHosts.has(localName)) return null;
 
   try {
     return chrome.dom?.openOrClosedShadowRoot(element) || null;

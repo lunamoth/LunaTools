@@ -835,6 +835,9 @@ class TabManager {
     this.urlCache = new Map();
     this.reverseUrlLookup = new Map();
     this.duplicateOperationQueues = new Map();
+    // A timed-out remove() is still a live Chrome request. Do not issue a
+    // second close or choose its doomed tab as the next surviving tab.
+    this.pendingDuplicateRemovals = new Map();
     this.tabCreationOrder = new Map();
     this.pendingDuplicateNavigation = new Map();
     this.nextTabCreationOrder = 1;
@@ -1274,7 +1277,8 @@ class TabManager {
           }
         }
       }
-      if (liveDuplicateTabs.length <= 1) return;
+      if (liveDuplicateTabs.length <= 1 ||
+          liveDuplicateTabs.some(tab => this.pendingDuplicateRemovals.has(tab.id))) return;
 
       const tabToKeep = this._selectDuplicateTabToKeep(
         liveDuplicateTabs, currentTab.id, currentBecameDuplicate
@@ -1340,33 +1344,51 @@ class TabManager {
             !wasAccessed(liveDuplicate);
           if (!removalStateIsSafe) continue;
 
+          // Recheck pending ownership after all awaited live-state reads. A
+          // timed-out operation may have started in another URL queue.
+          if (this.pendingDuplicateRemovals.has(liveKeeper.id) ||
+              this.pendingDuplicateRemovals.has(liveDuplicate.id)) return;
           let closeTimeout;
+          const removedId = liveDuplicate.id;
+          const keptId = liveKeeper.id;
+          const removal = Promise.resolve().then(() => chrome.tabs.remove(removedId))
+            .then(async () => {
+              this._removeUrlFromCache(removedId);
+              this._forgetTabCreationOrder(removedId);
+              // Only a successful Chrome response confirms a duplicate close,
+              // including a response delivered after the wait budget expired.
+              try {
+                await chrome.runtime.sendMessage({
+                  action: DUPLICATE_TAB_REMOVED_ACTION,
+                  tabId: removedId, keptTabId: keptId,
+                  windowId: currentTab.windowId, url: parsedUrl.href
+                });
+              } catch (_) {
+                // No extension page is required to be open during browsing.
+              }
+              return true;
+            }).finally(() => {
+              if (this.pendingDuplicateRemovals.get(removedId) === removal) {
+                this.pendingDuplicateRemovals.delete(removedId);
+              }
+            });
+          this.pendingDuplicateRemovals.set(removedId, removal);
           try {
             const removed = await Promise.race([
-              chrome.tabs.remove(liveDuplicate.id).then(() => true),
+              removal,
               new Promise(resolve => {
                 closeTimeout = setTimeout(() => resolve(false), TAB_CLOSE_RESPONSE_TIMEOUT_MS);
               })
             ]);
-            // A page's leave confirmation can keep Chrome's removal response pending.
-            // Release the URL queue and leave the cache and result notification alone.
-            if (!removed) return;
+            // Release the URL queue without forgetting the in-flight close.
+            if (!removed) {
+              void removal.catch(error => {
+                if (!this._isTabNotFoundError(error)) console.warn('LunaTools: 지연된 중복 탭 닫기 실패', error);
+              });
+              return;
+            }
           } finally {
             clearTimeout(closeTimeout);
-          }
-          this._removeUrlFromCache(liveDuplicate.id);
-          this._forgetTabCreationOrder(liveDuplicate.id);
-          // Report a completed common-cleaner operation, never an intention to
-          // delete. Open extension pages can follow the surviving tab through
-          // redirects without treating an unrelated disappearance as success.
-          try {
-            await chrome.runtime.sendMessage({
-              action: DUPLICATE_TAB_REMOVED_ACTION,
-              tabId: liveDuplicate.id, keptTabId: liveKeeper.id,
-              windowId: currentTab.windowId, url: parsedUrl.href
-            });
-          } catch (_) {
-            // No extension page is required to be open during normal browsing.
           }
         } catch (error) {
           // A failed get/update/remove never proves that either tab was closed.

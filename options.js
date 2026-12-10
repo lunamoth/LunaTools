@@ -839,6 +839,10 @@ document.addEventListener('DOMContentLoaded', () => {
         ]));
         try {
             const saved = await runWithLocalDataStorageLock(async () => {
+                // Recovery compares the current sync values with the journal's
+                // desired values. A normal settings save must not overwrite
+                // that evidence while recovery is still unresolved.
+                await recoverInterruptedRestore();
                 const stored = await chrome.storage.sync.get(SYNC_KEYS);
                 const current = Object.fromEntries(SYNC_KEYS.map(key => [key, normalizeStringArray(stored[key])]));
                 const changes = {};
@@ -855,7 +859,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
                 if (Object.keys(changes).length) await chrome.storage.sync.set(changes);
                 return { ...current, ...changes };
-            });
+            }, { requireLock: true });
             loadedSiteSettings = { ...baselineAtSave };
             for (const key of SYNC_KEYS) {
                 if (siteFields[key].value === draft[key]) {
