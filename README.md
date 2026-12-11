@@ -75,7 +75,7 @@
 <br><br/>
 
 ## 후원하기
-https://fairy.hada.io/@lunamoth
+* https://fairy.hada.io/@lunamoth
 <br><br/>
 
 ## 단축키 가이드 
@@ -85,7 +85,7 @@ https://fairy.hada.io/@lunamoth
 <br><br/>
 
 ## 업데이트 내역
-https://github.com/lunamoth/LunaTools/blob/main/CHANGELOG.md
+* https://github.com/lunamoth/LunaTools/blob/main/CHANGELOG.md
 
 ## 관련 글
 *   [LunaTools - lunamoth 4th 블로그 소개글](http://lunamoth.com/2319)
