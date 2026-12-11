@@ -1266,8 +1266,10 @@ class TabManager {
         try {
           const liveTab = await chrome.tabs.get(tabId);
           const liveUrl = this._refreshTabCacheFromLiveTab(liveTab);
+          // A pending close cannot provide a survivor or be issued again.
+          // The remaining live tabs can still be deduplicated independently.
           if (liveTab.windowId === currentTab.windowId && liveUrl?.href === parsedUrl.href &&
-              !this._hasPendingTabNavigation(liveTab)) {
+              !this._hasPendingTabNavigation(liveTab) && !this.pendingDuplicateRemovals.has(tabId)) {
             liveDuplicateTabs.push(liveTab);
           }
         } catch (error) {
@@ -1277,8 +1279,7 @@ class TabManager {
           }
         }
       }
-      if (liveDuplicateTabs.length <= 1 ||
-          liveDuplicateTabs.some(tab => this.pendingDuplicateRemovals.has(tab.id))) return;
+      if (liveDuplicateTabs.length <= 1) return;
 
       const tabToKeep = this._selectDuplicateTabToKeep(
         liveDuplicateTabs, currentTab.id, currentBecameDuplicate
@@ -1297,9 +1298,11 @@ class TabManager {
           const keeperUrl = this._refreshTabCacheFromLiveTab(liveKeeper);
           const duplicateUrl = this._refreshTabCacheFromLiveTab(liveDuplicate);
           if (liveKeeper.windowId !== currentTab.windowId || keeperUrl?.href !== parsedUrl.href ||
-              this._hasPendingTabNavigation(liveKeeper)) return;
+              this._hasPendingTabNavigation(liveKeeper) ||
+              this.pendingDuplicateRemovals.has(liveKeeper.id)) return;
           if (liveDuplicate.windowId !== currentTab.windowId || duplicateUrl?.href !== parsedUrl.href ||
-              this._hasPendingTabNavigation(liveDuplicate)) continue;
+              this._hasPendingTabNavigation(liveDuplicate) ||
+              this.pendingDuplicateRemovals.has(liveDuplicate.id)) continue;
 
           const wasAccessed = (tab) => Number.isFinite(duplicateTab.lastAccessed) &&
             Number.isFinite(tab.lastAccessed) && tab.lastAccessed > duplicateTab.lastAccessed;
@@ -1346,8 +1349,8 @@ class TabManager {
 
           // Recheck pending ownership after all awaited live-state reads. A
           // timed-out operation may have started in another URL queue.
-          if (this.pendingDuplicateRemovals.has(liveKeeper.id) ||
-              this.pendingDuplicateRemovals.has(liveDuplicate.id)) return;
+          if (this.pendingDuplicateRemovals.has(liveKeeper.id)) return;
+          if (this.pendingDuplicateRemovals.has(liveDuplicate.id)) continue;
           let closeTimeout;
           const removedId = liveDuplicate.id;
           const keptId = liveKeeper.id;
@@ -1424,21 +1427,29 @@ class TabManager {
     const references = rawReferences.map(reference => {
       const url = typeof reference?.url === 'string' && reference.url.length <= MAX_OPEN_TAB_URL_LENGTH
         ? this._tryParseUrl(reference.url) : null;
+      const confirmedDuplicateUrl = reference?.confirmedDuplicateUrl ?? null;
       if (!Number.isInteger(reference?.tabId) || reference.tabId < 0 ||
-          !Number.isInteger(reference.windowId) || reference.windowId < 0 || !url) {
+          !Number.isInteger(reference.windowId) || reference.windowId < 0 || !url ||
+          (confirmedDuplicateUrl !== null && (typeof confirmedDuplicateUrl !== 'string' ||
+            this._tryParseUrl(confirmedDuplicateUrl)?.href !== confirmedDuplicateUrl))) {
         throw new Error('탭 확인 요청의 창·탭·URL이 올바르지 않습니다.');
       }
-      return { ...reference, url: url.href };
+      return { ...reference, url: url.href, confirmedDuplicateUrl };
     });
     if (!(await ensureTabCacheInitialized())) throw new Error('탭 목록을 확인하지 못했습니다.');
 
-    const referenceIdsByWindow = new Map();
-    for (const { windowId, tabId } of references) {
-      if (!referenceIdsByWindow.has(windowId)) referenceIdsByWindow.set(windowId, new Set());
-      referenceIdsByWindow.get(windowId).add(tabId);
+    const referencesByWindow = new Map();
+    for (const { windowId, tabId, confirmedDuplicateUrl } of references) {
+      if (!referencesByWindow.has(windowId)) referencesByWindow.set(windowId, new Map());
+      const referencedTabs = referencesByWindow.get(windowId);
+      const previousUrl = referencedTabs.get(tabId);
+      if (previousUrl && confirmedDuplicateUrl && previousUrl !== confirmedDuplicateUrl) {
+        throw new Error('중복 탭 정리 후 복원된 탭의 주소가 변경되어 확인하지 못했습니다.');
+      }
+      referencedTabs.set(tabId, previousUrl || confirmedDuplicateUrl);
     }
     const tabsByWindow = new Map();
-    for (const [windowId, referenceIds] of referenceIdsByWindow) {
+    for (const [windowId, referencedTabs] of referencesByWindow) {
       // Await the common cleaner, including a navigation event already in
       // flight. No restoration exemption or protection state is involved.
       await Promise.all([...this.duplicateOperationQueues.entries()]
@@ -1450,7 +1461,9 @@ class TabManager {
         const url = this._refreshTabCacheFromLiveTab(tab);
         // The user can add tabs to the new window before verification ends.
         // Check only committed addresses of the referenced restoration tabs.
-        if (referenceIds.has(tab.id) && url && !this._hasPendingTabNavigation(tab) && !tabsByUrl.has(url.href)) {
+        const confirmedUrl = referencedTabs.get(tab.id);
+        if (referencedTabs.has(tab.id) && url && (!confirmedUrl || confirmedUrl === url.href) &&
+            !this._hasPendingTabNavigation(tab) && !tabsByUrl.has(url.href)) {
           tabsByUrl.set(url.href, tab);
         }
       }
@@ -1485,13 +1498,17 @@ class TabManager {
           liveTab = windowTabs.find(tab => tab.id === reference.tabId);
           liveUrl = this._tryParseUrl(this._getTabUrlString(liveTab));
         }
+        pendingNavigation = this._hasPendingTabNavigation(liveTab);
+        // Duplicate closure only proves that the survivor carried that
+        // committed URL. A later navigation can invalidate the result.
         if (liveTab?.windowId !== reference.windowId || !liveUrl ||
+            (reference.confirmedDuplicateUrl &&
+              (pendingNavigation || liveUrl.href !== reference.confirmedDuplicateUrl)) ||
             (reference.navigationFailed === true && liveUrl.href !== reference.url)) {
           throw new Error('복원된 탭의 창 또는 주소를 확인하지 못했습니다.');
         }
 
         // A pending navigation may still redirect to a different URL.
-        pendingNavigation = this._hasPendingTabNavigation(liveTab);
         if (pendingNavigation) break;
         const duplicates = windowTabs.filter(tab =>
           !this._hasPendingTabNavigation(tab) &&

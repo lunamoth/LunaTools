@@ -682,7 +682,9 @@ async function lunaToolsWriteTextToClipboard(text) {
     }
 
     handleBlur(event) {
-      if (!event.isTrusted) return;
+      // The window capture listener also sees form controls losing focus.
+      // Right-clicking outside one may blur it as part of this same gesture.
+      if (!event.isTrusted || event.target !== window) return;
       if (this.isMouseDown || this.suppressNextContextMenu) {
         this._resetState();
       }
@@ -2015,7 +2017,7 @@ async function lunaToolsWriteTextToClipboard(text) {
         String.raw`(${MONTH_NAME_SOURCE})\.?\s+(\d{1,2})(?:st|nd|rd|th)?${ENGLISH_YEAR_SOURCE}`,
         String.raw`(\d{1,2})(?:st|nd|rd|th)?\s+(${MONTH_NAME_SOURCE})\.?${ENGLISH_YEAR_SOURCE}`,
         String.raw`(?:(\d{4})\s*년\s*)?(\d{1,2})\s*월\s*(\d{1,2})\s*일`,
-        String.raw`(\d{4})[-./][ \t]*(?![ \t])(\d{1,2})[-./][ \t]*(?![ \t])(\d{1,2})`,
+        String.raw`(\d{4})[-./][ \t]*(?![ \t])(\d+)[-./][ \t]*(?![ \t])(\d+)`,
         String.raw`(\d{1,2})[-./][ \t]*(?![ \t])(\d{1,2})(?:[-./][ \t]*(?![ \t])(\d{4}|\d{2}))?`
     ].join('|');
     const POST_CLOCK_SEPARATOR = String.raw`(?:[\t\p{Zs}]+on[\t\p{Zs}]+|[\t\p{Zs}]*,[\t\p{Zs}]*|[\t\p{Zs}]+)`;
@@ -2653,7 +2655,10 @@ async function lunaToolsWriteTextToClipboard(text) {
                     year = parseInt(yearYMDStr, 10);
                     monthIndex = parseInt(monthYMDStr, 10) - 1;
                     day = parseInt(dayYMDStr, 10);
-                    parsedDateSuccessfully = this._isValidDate(year, monthIndex, day);
+                    // Consume an incorrectly padded numeric date with its
+                    // clock, so it cannot fall back to a date-less conversion.
+                    parsedDateSuccessfully = monthYMDStr.length <= 2 && dayYMDStr.length <= 2 &&
+                        this._isValidDate(year, monthIndex, day);
 
                 } else if (part1MDYStr) {
                     year = yearMDYStr ? parseInt(yearMDYStr, 10) : today.getFullYear();
@@ -4940,6 +4945,7 @@ async function lunaToolsWriteTextToClipboard(text) {
         };
 
         #rotationState = new WeakMap();
+        #rotationTarget = null;
 
         constructor() {
             document.addEventListener('keydown', this.#handleKeyDown.bind(this), true);
@@ -4988,6 +4994,13 @@ async function lunaToolsWriteTextToClipboard(text) {
                 .filter(video => this.#isVideoVisible(video));
             if (videos.length === 0) return null;
 
+            // Rotation changes the rectangle used for ranking. Keep the target
+            // for the rest of its rotation cycle unless another video is hovered.
+            const target = this.#rotationTarget?.deref();
+            if (target && videos.includes(target) && this.#isVideoInViewport(target) &&
+                !videos.some(video => video !== target && video.matches(':hover'))) {
+                return target;
+            }
             videos.sort((a, b) => this.#scoreVideo(b) - this.#scoreVideo(a));
             return videos[0];
         }
@@ -5094,11 +5107,13 @@ async function lunaToolsWriteTextToClipboard(text) {
             if (nextStep === 0) {
                 this.#restoreOriginalStyle(video, state);
                 this.#rotationState.delete(video);
+                this.#rotationTarget = null;
                 return;
             }
 
             state.step = nextStep;
             this.#rotationState.set(video, state);
+            this.#rotationTarget = new WeakRef(video);
             this.#writeRotationStyle(video, state);
             this.#observeRotationStyle(video, state);
         }

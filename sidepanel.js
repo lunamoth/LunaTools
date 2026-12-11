@@ -3250,16 +3250,20 @@ document.addEventListener('DOMContentLoaded', function() {
                 }
                 const visited = new Set();
                 let replacement = confirmedRemovals.get(tabId);
-                if (!replacement) return false;
+                const confirmedUrl = replacement?.url;
+                if (!confirmedUrl) return false;
                 while (confirmedRemovals.has(replacement.tabId)) {
                     if (visited.has(replacement.tabId)) return false;
                     visited.add(replacement.tabId);
                     replacement = confirmedRemovals.get(replacement.tabId);
+                    // A later close for a different address does not preserve
+                    // the page that the original tab actually opened.
+                    if (replacement.url !== confirmedUrl) return false;
                 }
                 try {
                     const survivor = await chrome.tabs.get(replacement.tabId);
                     return survivor.windowId === targetWindowId && !survivor.pendingUrl &&
-                        Boolean(replacement.url) && normalizeUrlForOpening(survivor.url || '') === replacement.url;
+                        normalizeUrlForOpening(survivor.url || '') === confirmedUrl;
                 } catch (_) {
                     return false;
                 }
@@ -5230,8 +5234,8 @@ document.addEventListener('DOMContentLoaded', function() {
               sender?.id !== chrome.runtime.id || sender?.tab) return false;
           if (createdWindowIds.includes(message.windowId) &&
               Number.isInteger(message.tabId) && Number.isInteger(message.keptTabId) &&
-              message.tabId !== message.keptTabId) {
-            tabReplacements.set(message.tabId, message.keptTabId);
+              message.tabId !== message.keptTabId && typeof message.url === 'string' && message.url) {
+            tabReplacements.set(message.tabId, { tabId: message.keptTabId, duplicateUrl: message.url });
           }
           sendResponse({ ok: true });
           return false;
@@ -5240,9 +5244,9 @@ document.addEventListener('DOMContentLoaded', function() {
           const ownedRestoreTab = restoreOwnedTabsById.get(removedTabId);
           const isTrackedTab = Boolean(ownedRestoreTab) ||
             createdRestoreTabs.some(tab => tab.tabId === removedTabId) ||
-            [...tabReplacements.values()].includes(removedTabId);
+            [...tabReplacements.values()].some(replacement => replacement.tabId === removedTabId);
           if (isTrackedTab && Number.isInteger(addedTabId) && Number.isInteger(removedTabId) && addedTabId !== removedTabId) {
-            tabReplacements.set(removedTabId, addedTabId);
+            tabReplacements.set(removedTabId, { tabId: addedTabId });
 
             if (ownedRestoreTab) {
               ownedRestoreTab.interactedBeforeReplacement =
@@ -5458,15 +5462,24 @@ document.addEventListener('DOMContentLoaded', function() {
           for (let attempt = 0; ; attempt += 1) {
             const references = createdRestoreTabs.map(restoreTab => {
               let tabId = restoreTab.tabId;
+              let confirmedDuplicateUrl;
               const visited = new Set();
               while (tabReplacements.has(tabId)) {
                 if (visited.has(tabId)) throw new Error('중복 탭 정리 결과가 올바르지 않습니다.');
                 visited.add(tabId);
-                tabId = tabReplacements.get(tabId);
+                const replacement = tabReplacements.get(tabId);
+                if (replacement.duplicateUrl) {
+                  if (confirmedDuplicateUrl && replacement.duplicateUrl !== confirmedDuplicateUrl) {
+                    throw new Error('중복 탭 정리 후 복원된 탭의 주소가 변경되어 확인하지 못했습니다.');
+                  }
+                  confirmedDuplicateUrl = replacement.duplicateUrl;
+                }
+                tabId = replacement.tabId;
               }
               return {
                 tabId, windowId: restoreTab.windowId,
                 url: restoreTab.expectedUrl,
+                confirmedDuplicateUrl,
                 navigationFailed: restoreTab.navigationFailed === true && tabId === restoreTab.currentTabId
               };
             });
