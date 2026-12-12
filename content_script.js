@@ -2010,16 +2010,26 @@ async function lunaToolsWriteTextToClipboard(text) {
     const ENGLISH_WEEKDAY_SOURCE = String.raw`(?:mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)\.?`;
     const WEEKDAY_SOURCE = String.raw`(?:\((?:${ENGLISH_WEEKDAY_SOURCE}|[월화수목금토일](?:요일)?)\)|${ENGLISH_WEEKDAY_SOURCE}|[월화수목금토일]요일)`;
     // A two-digit count in "July 21, 10 seats left" is separate from the date.
-    const ENGLISH_YEAR_SOURCE = String.raw`(?:(?:,\s*|\s+)(\d{4}|\d{2}(?![\t\p{Zs}]+[\p{L}\p{M}-]+[\t\p{Zs}]+(?:left|remaining|available)\b)))?`;
+    const ENGLISH_YEAR_VALUE_SOURCE = String.raw`\d{4}|\d{2}(?![\t\p{Zs}]+[\p{L}\p{M}-]+[\t\p{Zs}]+(?:left|remaining|available)\b)`;
     // Both date positions use the same fields in the same order. Calendar validity
     // and the source timezone's year are checked once, after matching the clock.
-    const CALENDAR_DATE_SOURCE = [
-        String.raw`(${MONTH_NAME_SOURCE})\.?\s+(\d{1,2})(?:st|nd|rd|th)?${ENGLISH_YEAR_SOURCE}`,
-        String.raw`(\d{1,2})(?:st|nd|rd|th)?\s+(${MONTH_NAME_SOURCE})\.?${ENGLISH_YEAR_SOURCE}`,
-        String.raw`(?:(\d{4})\s*년\s*)?(\d{1,2})\s*월\s*(\d{1,2})\s*일`,
-        String.raw`(\d{4})[-./][ \t]*(?![ \t])(\d+)[-./][ \t]*(?![ \t])(\d+)`,
-        String.raw`(\d{1,2})[-./][ \t]*(?![ \t])(\d{1,2})(?:[-./][ \t]*(?![ \t])(\d{4}|\d{2}))?`
-    ].join('|');
+    const getCalendarDateSource = (captureFields) => {
+        const field = source => captureFields ? `(${source})` : `(?:${source})`;
+        const monthName = field(MONTH_NAME_SOURCE);
+        const dateNumber = field(String.raw`\d{1,2}`);
+        const year = field(String.raw`\d{4}`);
+        const englishYear = String.raw`(?:(?:,\s*|\s+)${field(ENGLISH_YEAR_VALUE_SOURCE)})?`;
+        const separator = String.raw`[-./][ \t]*(?![ \t])`;
+        const digits = field(String.raw`\d+`);
+        return [
+            String.raw`${monthName}\.?\s+${dateNumber}(?:st|nd|rd|th)?${englishYear}`,
+            String.raw`${dateNumber}(?:st|nd|rd|th)?\s+${monthName}\.?${englishYear}`,
+            String.raw`(?:${year}\s*년\s*)?${dateNumber}\s*월\s*${dateNumber}\s*일`,
+            `${year}${separator}${digits}${separator}${digits}`,
+            String.raw`${dateNumber}${separator}${dateNumber}(?:${separator}${field(String.raw`\d{4}|\d{2}`)})?`
+        ].join('|');
+    };
+    const CALENDAR_DATE_SOURCE = getCalendarDateSource(true);
     const POST_CLOCK_SEPARATOR = String.raw`(?:[\t\p{Zs}]+on[\t\p{Zs}]+|[\t\p{Zs}]*,[\t\p{Zs}]*|[\t\p{Zs}]+)`;
     const POST_CLOCK_CALENDAR = String.raw`(?:${WEEKDAY_SOURCE}(?:[\t\p{Zs}]*,[\t\p{Zs}]*|[\t\p{Zs}]+))?(?:${CALENDAR_DATE_SOURCE})(?![\p{L}\p{M}\p{N}\p{Pc}/-]|[.]\d)`;
     // Treat whitespace runs as one unit to avoid backtracking through a long gap.
@@ -2030,8 +2040,12 @@ async function lunaToolsWriteTextToClipboard(text) {
     const UTC_OFFSET_SOURCE = String.raw`(?:UTC|GMT)[+\-\u2212\uFE63\uFF0D]\d{1,2}(?::?\d{2})?`;
     const TIME_ZONE_SOURCE = String.raw`${UTC_OFFSET_SOURCE}|${ZONE_ABBREVIATIONS}|\b(?:Pacific|Mountain|Central|Eastern|Atlantic|Alaska|Hawaii|Greenwich Mean|Coordinated Universal)(?: Standard| Daylight| European)? Time\b`;
     const CLOCK_AM_PM_SOURCE = String.raw`a\.?m\.?|p\.?m\.?`;
-    const JOINED_TIME_RANGE_SEPARATOR_SOURCE = String.raw`[-\u2212\uFE63\uFF0D](?=(?:(?:오전|오후)\s*)?\d{1,2}(?::\d{2}){0,2}(?:\s*(?:${CLOCK_AM_PM_SOURCE}))?\s+(?:${TIME_ZONE_SOURCE})(?![\p{L}\p{M}\p{N}\p{Pc}]))`;
+    // An endpoint after a joined hyphen can include its own date. Use the
+    // same date grammar without introducing capturing groups in the lookahead.
+    const JOINED_RANGE_DATE_SOURCE = `(?:(?:${getCalendarDateSource(false)})${DATE_CLOCK_SEPARATOR})?`;
+    const JOINED_TIME_RANGE_SEPARATOR_SOURCE = String.raw`[-\u2212\uFE63\uFF0D](?=${JOINED_RANGE_DATE_SOURCE}(?:at\s+)?(?:(?:오전|오후)\s*)?\d{1,2}(?::\d{2}){0,2}(?:\s*(?:${CLOCK_AM_PM_SOURCE}))?\s+(?:${TIME_ZONE_SOURCE})(?![\p{L}\p{M}\p{N}\p{Pc}]))`;
     const TIME_RANGE_SEPARATOR = /^(?:[^\S\r\n\u2028\u2029]*[-\u2212\uFE63\uFF0D\u2010-\u2015~～][^\S\r\n\u2028\u2029]*|[^\S\r\n\u2028\u2029]+to[^\S\r\n\u2028\u2029]+)/iu;
+    const CLOCK_LIST_ITEM_SEPARATOR = /^(?:[\t\p{Zs}]*[\r\n\u2028\u2029])+[\t\p{Zs}]*[-\u2010-\u2015][\t\p{Zs}]+/u;
     // A dash joined to a time zone must either begin a complete time range
     // or be consumed as part of a numeric UTC/GMT offset.
     const IMMEDIATE_TIME_RANGE_SEPARATOR_SOURCE = String.raw`(?:[\u2010-\u2015~～]|[-\u2212\uFE63\uFF0D](?=[^\S\r\n\u2028\u2029])|${JOINED_TIME_RANGE_SEPARATOR_SOURCE})`;
@@ -2608,8 +2622,16 @@ async function lunaToolsWriteTextToClipboard(text) {
                     rangeContext = null;
                     continue;
                 }
+                // A complete clock after a new line's bullet starts another
+                // entry. Keep rejecting incomplete same-line ranges and math.
+                let startsAnotherEntry = false;
+                const listItemSeparator = !nextRangeClock && CLOCK_LIST_ITEM_SEPARATOR.exec(rightContext);
+                if (listItemSeparator) {
+                    REGEXES.NEXT_RANGE_CLOCK.lastIndex = REGEXES.TIME_EXTRACTION_PATTERN.lastIndex + listItemSeparator[0].length;
+                    startsAnotherEntry = REGEXES.NEXT_RANGE_CLOCK.test(inputText);
+                }
                 if ((!previousRange && COMPOUND_NUMERIC_LEFT_CONTEXT_REGEX.test(leftContext)) ||
-                    (!nextRangeClock && (IMMEDIATE_TIME_RANGE_SEPARATOR.test(rightContext) ||
+                    (!nextRangeClock && !startsAnotherEntry && (IMMEDIATE_TIME_RANGE_SEPARATOR.test(rightContext) ||
                         COMPOUND_NUMERIC_RIGHT_CONTEXT_REGEX.test(rightContext)))) {
                     continue;
                 }

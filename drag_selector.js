@@ -371,8 +371,7 @@
                     if (url.href.slice(0, hashIndex) === documentHref) {
                         if (url.href === currentHref || !url.hash || /^#(?:top$|:~:text=)/i.test(url.hash)) return null;
                         // 문서 목차와 해시로 화면을 바꾸는 앱을 구분합니다.
-                        if (!/^#!?\//.test(url.hash) && (currentHref === documentHref ||
-                            this.#hasDocumentAnchor(url.hash) || this.#hasDocumentAnchor(currentHref.slice(documentHref.length)))) {
+                        if (!/^#!?\//.test(url.hash) && this.#hasDocumentAnchor(url.hash)) {
                             return null;
                         }
                     }
@@ -1224,31 +1223,34 @@
         }
     };
 
+    const DRAG_SETTINGS_RETRY_INITIAL_MS = 1000;
+    const DRAG_SETTINGS_RETRY_MAX_MS = 30000;
     let dragSettingsGeneration = 0;
 
-    const loadAndSyncDragSelectorState = () => {
+    const loadAndSyncDragSelectorState = async (retryDelay = DRAG_SETTINGS_RETRY_INITIAL_MS) => {
         const generation = ++dragSettingsGeneration;
 
         try {
-            chrome.storage.sync.get({ disabledDragSites: [] }, ({ disabledDragSites }) => {
-                if (generation !== dragSettingsGeneration) return;
-
-                if (chrome.runtime.lastError) {
-                    // 설정 상태를 확인할 수 없을 때 전역 드래그 훅을 임의로 활성화하지 않습니다.
-                    // 웹페이지 기본 인터랙션 보존을 우선하여 fail-safe로 비활성 상태를 유지합니다.
-                    destroyDragSelector();
-                    return;
-                }
-                syncDragSelectorState(disabledDragSites);
-            });
-        } catch {
+            const { disabledDragSites } = await chrome.storage.sync.get({ disabledDragSites: [] });
             if (generation === dragSettingsGeneration) {
-                destroyDragSelector();
+                syncDragSelectorState(disabledDragSites);
             }
+        } catch {
+            if (generation !== dragSettingsGeneration) return;
+            destroyDragSelector();
+            if (!chrome.runtime?.id) return;
+
+            // Keep the site's own drag handling while settings are unavailable.
+            // A newer storage event cancels this retry through the generation check.
+            setTimeout(() => {
+                if (generation === dragSettingsGeneration && chrome.runtime?.id) {
+                    void loadAndSyncDragSelectorState(Math.min(retryDelay * 2, DRAG_SETTINGS_RETRY_MAX_MS));
+                }
+            }, retryDelay);
         }
     };
 
-    loadAndSyncDragSelectorState();
+    void loadAndSyncDragSelectorState();
 
     try {
         chrome.storage.onChanged.addListener((changes, areaName) => {

@@ -1383,12 +1383,12 @@ class TabManager {
                 closeTimeout = setTimeout(() => resolve(false), TAB_CLOSE_RESPONSE_TIMEOUT_MS);
               })
             ]);
-            // Release the URL queue without forgetting the in-flight close.
+            // Keep the in-flight close tracked and continue with other duplicates.
             if (!removed) {
               void removal.catch(error => {
                 if (!this._isTabNotFoundError(error)) console.warn('LunaTools: 지연된 중복 탭 닫기 실패', error);
               });
-              return;
+              continue;
             }
           } finally {
             clearTimeout(closeTimeout);
@@ -1882,13 +1882,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.action === 'waitForDuplicateTabOperations' && !sender?.tab &&
       sender?.id === chrome.runtime.id && Number.isInteger(message.windowId) && message.windowId >= 0) {
     // A tab may disappear before its confirmed removal notification arrives.
-    // Wait for already-running cleanup in this window, without starting a new
-    // deduplication pass or treating arbitrary missing tabs as duplicates.
+    // Its close may still be tracked even after the window's queue has finished.
     const prefix = `${message.windowId}\u0000`;
-    Promise.allSettled([...tabManager.duplicateOperationQueues.entries()]
+    const pendingClose = tabManager.pendingDuplicateRemovals.get(message.tabId);
+    const operations = pendingClose ? [pendingClose] : [...tabManager.duplicateOperationQueues.entries()]
       .filter(([key]) => key.startsWith(prefix))
-      .map(([, operation]) => operation))
-      .then(() => sendResponse({ ok: true }));
+      .map(([, operation]) => operation);
+    let timeoutId;
+    Promise.race([
+      Promise.allSettled(operations),
+      new Promise(resolve => { timeoutId = setTimeout(resolve, TAB_CLOSE_RESPONSE_TIMEOUT_MS); })
+    ]).then(() => sendResponse({ ok: true })).finally(() => clearTimeout(timeoutId));
     return true;
   }
 

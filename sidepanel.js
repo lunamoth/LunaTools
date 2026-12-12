@@ -3244,7 +3244,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 if (!confirmedRemovals.has(tabId)) {
                     try {
                         await chrome.runtime.sendMessage({
-                            action: 'waitForDuplicateTabOperations', windowId: targetWindowId
+                            action: 'waitForDuplicateTabOperations', windowId: targetWindowId, tabId
                         });
                     } catch (_) {}
                 }
@@ -3287,9 +3287,13 @@ document.addEventListener('DOMContentLoaded', function() {
                 if (isCancelled()) return createdTab;
 
                 const currentTab = await chrome.tabs.get(tabId);
+                if (isCancelled()) return createdTab;
+                if (!normalizeBrowserTabUrl(currentTab?.pendingUrl || currentTab?.url)) {
+                    throw new Error('새 탭에서 열 수 있는 웹 URL을 확인하지 못했습니다.');
+                }
                 // The tabs API cannot distinguish a redirected URL from a new
                 // navigation into this background tab. Keep either one loaded.
-                if (isCancelled() || !hasCommittedTabNavigation(currentTab) || !isUntouchedRunTab(
+                if (!hasCommittedTabNavigation(currentTab) || !isUntouchedRunTab(
                     currentTab,
                     createdTab,
                     normalizedUrl,
