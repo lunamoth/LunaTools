@@ -3168,11 +3168,11 @@ document.addEventListener('DOMContentLoaded', function() {
             Boolean(normalizeBrowserTabUrl(tab?.url));
 
         async function waitForTabUrlAssignment(tabId, initialTab, isCancelled) {
-            const deadline = Date.now() + CONFIG.DELAY_LOADING_NAVIGATION_WAIT_MS;
+            const deadline = performance.now() + CONFIG.DELAY_LOADING_NAVIGATION_WAIT_MS;
             let latestTab = initialTab;
 
             // Wait for Chrome to commit a web URL before considering discard.
-            while (!hasCommittedTabNavigation(latestTab) && Date.now() < deadline) {
+            while (!hasCommittedTabNavigation(latestTab) && performance.now() < deadline) {
                 if (isCancelled()) return;
                 await wait(100);
                 if (isCancelled()) return;
@@ -3223,53 +3223,67 @@ document.addEventListener('DOMContentLoaded', function() {
             }
 
             let createdTab = null;
-            const confirmedRemovals = new Map();
+            const successors = new Map();
+            const onTabReplaced = (addedId, removedId) => {
+                if (Number.isInteger(addedId) && Number.isInteger(removedId) && addedId !== removedId) {
+                    successors.set(removedId, { tabId: addedId });
+                }
+            };
             const onDuplicateRemoved = (message, sender, sendResponse) => {
                 if (message?.action !== 'duplicateTabRemoved' ||
                     sender?.id !== chrome.runtime.id || sender?.tab ||
                     message.windowId !== targetWindowId ||
                     !Number.isInteger(message.tabId) || !Number.isInteger(message.keptTabId) ||
                     message.tabId === message.keptTabId) return false;
-                confirmedRemovals.set(message.tabId, {
-                    tabId: message.keptTabId, url: normalizeUrlForOpening(message.url || '')
+                successors.set(message.tabId, {
+                    tabId: message.keptTabId, url: normalizeBrowserTabUrl(message.url)
                 });
                 sendResponse({ ok: true });
                 return false;
             };
-            const hasConfirmedLiveDuplicateSurvivor = async (tabId) => {
+            const hasConfirmedLiveSuccessor = async (tabId) => {
                 if (!Number.isInteger(tabId)) return false;
-                // The common cleaner emits this event only after tabs.remove()
-                // succeeds. Wait for notification delivery if the missing-tab
-                // rejection reached the panel before that event.
-                if (!confirmedRemovals.has(tabId)) {
+                // A prerender replacement can precede or follow a duplicate
+                // removal. Follow only observed ID changes, never a URL search.
+                const visited = new Set();
+                let confirmedUrl;
+                let waited = false;
+                while (!isCancelled()) {
+                    if (visited.has(tabId)) return false;
+                    const next = successors.get(tabId);
+                    if (next) {
+                        visited.add(tabId);
+                        if (next.url !== undefined) {
+                            if (!next.url || (confirmedUrl && confirmedUrl !== next.url)) return false;
+                            confirmedUrl = next.url;
+                        }
+                        tabId = next.tabId;
+                        continue;
+                    }
+                    if (visited.size) {
+                        try {
+                            const survivor = await chrome.tabs.get(tabId);
+                            if (successors.has(tabId)) continue;
+                            return survivor.windowId === targetWindowId && !survivor.pendingUrl &&
+                                normalizeBrowserTabUrl(survivor.url) === (confirmedUrl || normalizedUrl);
+                        } catch (_) {
+                            if (successors.has(tabId)) continue;
+                        }
+                    }
+                    // Closing can precede delivery of the cleaner's notification.
+                    if (waited) return false;
+                    waited = true;
                     try {
                         await chrome.runtime.sendMessage({
                             action: 'waitForDuplicateTabOperations', windowId: targetWindowId, tabId
                         });
                     } catch (_) {}
                 }
-                const visited = new Set();
-                let replacement = confirmedRemovals.get(tabId);
-                const confirmedUrl = replacement?.url;
-                if (!confirmedUrl) return false;
-                while (confirmedRemovals.has(replacement.tabId)) {
-                    if (visited.has(replacement.tabId)) return false;
-                    visited.add(replacement.tabId);
-                    replacement = confirmedRemovals.get(replacement.tabId);
-                    // A later close for a different address does not preserve
-                    // the page that the original tab actually opened.
-                    if (replacement.url !== confirmedUrl) return false;
-                }
-                try {
-                    const survivor = await chrome.tabs.get(replacement.tabId);
-                    return survivor.windowId === targetWindowId && !survivor.pendingUrl &&
-                        normalizeUrlForOpening(survivor.url || '') === confirmedUrl;
-                } catch (_) {
-                    return false;
-                }
+                return false;
             };
 
             chrome.runtime.onMessage.addListener(onDuplicateRemoved);
+            chrome.tabs.onReplaced?.addListener(onTabReplaced);
             try {
                 const newTab = await chrome.tabs.create({
                     windowId: targetWindowId, url: normalizedUrl, active: false
@@ -3330,7 +3344,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 if (isCancelled()) return createdTab;
                 const missingTab = /no tab with id|invalid tab id|tab id not found/i
                     .test(String(error?.message || error));
-                if (missingTab && await hasConfirmedLiveDuplicateSurvivor(createdTab?.id)) {
+                if (missingTab && await hasConfirmedLiveSuccessor(createdTab?.id)) {
                     // The requested page is already open. Return only the
                     // original creation ID: cancellation must never remove the
                     // existing survivor, which belongs to the user.
@@ -3343,6 +3357,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 throw error;
             } finally {
                 chrome.runtime.onMessage.removeListener(onDuplicateRemoved);
+                chrome.tabs.onReplaced?.removeListener(onTabReplaced);
             }
         }
 
@@ -4453,6 +4468,19 @@ document.addEventListener('DOMContentLoaded', function() {
         ]);
       };
 
+      // Restoring a saved group always creates a private group. A subsequent
+      // share or metadata edit must protect it during navigation and rollback.
+      const isUnchangedRestoreGroup = async (restoreTab) => {
+        try {
+          const group = await chrome.tabGroups.get(restoreTab.expectedGroupId);
+          return group?.windowId === restoreTab.windowId && group.shared !== true &&
+            (!restoreTab.expectedGroupSignature ||
+              getSessionGroupInfoSignature(group) === restoreTab.expectedGroupSignature);
+        } catch (_) {
+          return false;
+        }
+      };
+
       const isStableSessionClosingCandidate = (
         liveTab,
         candidate,
@@ -5141,7 +5169,7 @@ document.addEventListener('DOMContentLoaded', function() {
         windowId,
         onGroupCreated = null,
         onGroupConfigured = null,
-        resolveOwnedTabId = tabId => tabId
+        verifyGroupTabs
       ) => {
         const groupsToRestore = new Map();
         createdTabs.forEach(({ savedTab, createdTabId }) => {
@@ -5154,7 +5182,7 @@ document.addEventListener('DOMContentLoaded', function() {
         });
 
         if (groupsToRestore.size === 0) return;
-        if (!chrome.tabs?.group || !chrome.tabGroups?.update) {
+        if (!chrome.tabs?.group || !chrome.tabGroups?.update || !chrome.tabGroups.get) {
           throw new Error(CONSTANTS.MESSAGES.SESSION_TAB_GROUP_RESTORE_FAILED);
         }
 
@@ -5165,9 +5193,9 @@ document.addEventListener('DOMContentLoaded', function() {
             throw new Error(CONSTANTS.MESSAGES.SESSION_TAB_GROUP_RESTORE_FAILED);
           }
           try {
-            // A placeholder may have been replaced while an earlier group was
-            // configured. Resolve its current owned ID just before grouping.
-            const currentTabIds = tabIds.map(resolveOwnedTabId);
+            // Grouping can move a tab out of a different window or group.
+            // Validate before each layout change, not just before navigation.
+            const currentTabIds = await verifyGroupTabs(tabIds, -1);
             const newGroupId = await chrome.tabs.group({ tabIds: currentTabIds, createProperties: { windowId } });
             if (typeof onGroupCreated === 'function') {
               tabIds.forEach(tabId => onGroupCreated(tabId, newGroupId));
@@ -5177,6 +5205,7 @@ document.addEventListener('DOMContentLoaded', function() {
             if (groupInfo && SUPPORTED_TAB_GROUP_COLORS.has(groupInfo.color)) updateProperties.color = groupInfo.color;
             if (groupInfo && typeof groupInfo.collapsed === 'boolean') updateProperties.collapsed = groupInfo.collapsed;
             if (Object.keys(updateProperties).length > 0) {
+              await verifyGroupTabs(tabIds, newGroupId);
               await chrome.tabGroups.update(newGroupId, updateProperties);
             }
             if (typeof onGroupConfigured === 'function') {
@@ -5268,6 +5297,8 @@ document.addEventListener('DOMContentLoaded', function() {
               tabInteractionTracker.watch(replacementTab);
               if (ownedRestoreTab.movementTrackingStarted === true) {
                 tabInteractionTracker.watchMovement(replacementTab);
+              }
+              if (ownedRestoreTab.expectedGroupSignature) {
                 tabInteractionTracker.watchGroup(replacementTab, ownedRestoreTab.expectedGroupId);
               }
             }
@@ -5294,14 +5325,18 @@ document.addEventListener('DOMContentLoaded', function() {
 
             const createdTabs = [];
             const windowRestoreTabs = [];
-            let createdFirstTab = Array.isArray(createdWindow.tabs)
-              ? createdWindow.tabs.find(tab => Number.isInteger(tab?.id))
-              : null;
-            if (!createdFirstTab) {
-              const createdWindowTabs = await chrome.tabs.query({ windowId: createdWindowId });
-              createdFirstTab = createdWindowTabs.find(tab => Number.isInteger(tab?.id));
+            const initialTabs = createdWindow.tabs?.length ? createdWindow.tabs :
+              await chrome.tabs.query({ windowId: createdWindowId });
+            let createdFirstTab = initialTabs.length === 1 ? initialTabs[0] : null;
+            // The creation snapshot can precede URL assignment. Refresh it
+            // before pinning, and never guess which tab owns a blank URL.
+            if (Number.isInteger(createdFirstTab?.id) &&
+                (firstTab.pinned || (!createdFirstTab.url && !createdFirstTab.pendingUrl))) {
+              createdFirstTab = await chrome.tabs.get(createdFirstTab.id);
             }
-            if (!Number.isInteger(createdFirstTab?.id)) {
+            if (!Number.isInteger(createdFirstTab?.id) || createdFirstTab.windowId !== createdWindowId ||
+                !isRestorePlaceholder(createdFirstTab) || createdFirstTab.pinned ||
+                getSessionTabGroupId(createdFirstTab) >= 0 || getSessionTabSplitViewId(createdFirstTab) >= 0) {
               throw new Error('복원된 창의 첫 번째 탭을 확인할 수 없습니다.');
             }
 
@@ -5373,14 +5408,44 @@ document.addEventListener('DOMContentLoaded', function() {
                 if (restoreTab) {
                   restoreTab.expectedGroupId = groupId;
                   restoreTab.expectedGroupSignature = expectedGroupSignature;
+                  // Protect each finished group while later groups are built.
+                  tabInteractionTracker.watchGroup(restoreTab.currentTabId, groupId);
                 }
               },
-              originalTabId => {
-                const restoreTab = windowRestoreTabs.find(item => item.tabId === originalTabId);
-                if (!restoreTab || !restoreOwnedTabsById.has(restoreTab.currentTabId)) {
-                  throw new Error('복원된 탭 그룹의 현재 탭을 확인하지 못했습니다.');
+              async (originalIds, groupId) => {
+                const members = originalIds.map(id => windowRestoreTabs.find(item => item.tabId === id));
+                for (let attempt = 0; attempt < CONSTANTS.LIMITS.MAX_RESTORE_TABS; attempt++) {
+                  const ids = members.map(item => item.currentTabId);
+                  const [tabs, group] = await Promise.all([
+                    chrome.tabs.query({ windowId: createdWindowId, groupId }),
+                    groupId >= 0 ? chrome.tabGroups.get(groupId) : null
+                  ]);
+                  // A replacement or a pending focus check invalidates this snapshot.
+                  if (members.some((item, i) => item.currentTabId !== ids[i])) continue;
+                  const pending = ids.map(id => tabInteractionTracker.getPendingInteraction(id)).filter(Boolean);
+                  if (pending.length) {
+                    await Promise.all(pending);
+                    continue;
+                  }
+                  const liveById = new Map(tabs.map(tab => [tab.id, tab]));
+                  const changedGroup = groupId >= 0 && (group?.windowId !== createdWindowId ||
+                    group.shared === true || tabs.length !== ids.length);
+                  let changed = false;
+                  for (const item of members) {
+                    const id = item.currentTabId;
+                    const live = liveById.get(id);
+                    if (changedGroup || restoreOwnedTabsById.get(id) !== item ||
+                        !isRestorePlaceholder(live) || live.pinned || getSessionTabGroupId(live) !== groupId ||
+                        getSessionTabSplitViewId(live) >= 0 || item.interactedBeforeReplacement ||
+                        tabInteractionTracker.hasInteracted(id)) {
+                      item.changedBeforeNavigation = true;
+                      changed = true;
+                    }
+                  }
+                  if (changed) break;
+                  return ids;
                 }
-                return restoreTab.currentTabId;
+                throw new Error('복원 중 탭 상태가 변경되어 그룹 구성을 중단했습니다.');
               }
             );
 
@@ -5393,10 +5458,6 @@ document.addEventListener('DOMContentLoaded', function() {
               restoreTab.movementTrackingStarted = true;
               const trackedTab = { id: ownedTabId, windowId: restoreTab.windowId };
               tabInteractionTracker.watchMovement(trackedTab);
-              // Start after our own group configuration. Later metadata edits
-              // must invalidate URL assignment/rollback even if they happen
-              // during the final asynchronous tab lookup or are reverted.
-              tabInteractionTracker.watchGroup(trackedTab, restoreTab.expectedGroupId);
             }
 
             // With the structural layout in place, assign the real URLs. Verify
@@ -5414,6 +5475,10 @@ document.addEventListener('DOMContentLoaded', function() {
                 }
                 const tabId = restoreTab.currentTabId;
                 try {
+                  if (restoreTab.expectedGroupId >= 0 && !(await isUnchangedRestoreGroup(restoreTab))) {
+                    restoreTab.changedBeforeNavigation = true;
+                    throw new Error('복원 중 탭 그룹의 상태를 확인할 수 없거나 변경되어 URL 적용을 중단했습니다.');
+                  }
                   const livePlaceholderTab = await chrome.tabs.get(tabId);
                   if (restoreTab.currentTabId !== tabId) continue;
                   const pendingInteraction = tabInteractionTracker.getPendingInteraction(tabId);
@@ -5542,17 +5607,8 @@ document.addEventListener('DOMContentLoaded', function() {
                   ? restoreTab.expectedGroupId
                   : -1;
                 const hasGroupMembershipChanged = currentGroupId !== expectedGroupId;
-                let hasGroupMetadataChanged = false;
-                if (!hasGroupMembershipChanged && expectedGroupId >= 0 &&
-                    restoreTab.expectedGroupSignature) {
-                  try {
-                    const liveGroup = await chrome.tabGroups.get(expectedGroupId);
-                    hasGroupMetadataChanged = liveGroup?.windowId !== restoreTab.windowId ||
-                      getSessionGroupInfoSignature(liveGroup) !== restoreTab.expectedGroupSignature;
-                  } catch (_) {
-                    hasGroupMetadataChanged = true;
-                  }
-                }
+                const hasGroupMetadataChanged = !hasGroupMembershipChanged && expectedGroupId >= 0 &&
+                  !(await isUnchangedRestoreGroup(restoreTab));
                 const hasUserInteraction = restoreTab.preserveFromRollback === true ||
                   restoreTab.changedBeforeNavigation === true ||
                   restoreTab.interactedBeforeReplacement === true ||

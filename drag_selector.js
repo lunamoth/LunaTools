@@ -357,10 +357,12 @@
             // HTML 앵커의 href는 문자열이지만 SVG 앵커는 SVGAnimatedString입니다.
             // 두 경우 모두 같은 기준 주소로 해석해 링크 하나의 형식 차이가
             // 페이지 전체의 드래그 선택을 중단시키지 않도록 합니다.
-            const href = typeof link?.href === 'string'
-                ? link.href
-                : link?.getAttribute?.('href');
-            if (typeof href !== 'string' || !href.trim()) return null;
+            // An empty href resolves to the document or <base> URL. Neither
+            // is a link the user selected for copying or opening.
+            const rawHref = link?.getAttribute?.('href');
+            if (!rawHref?.trim()) return null;
+            const href = typeof link.href === 'string' ? link.href : rawHref;
+            if (!href.trim()) return null;
 
             try {
                 const url = new URL(href, link.baseURI || document.baseURI);

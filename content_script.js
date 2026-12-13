@@ -1882,9 +1882,9 @@ async function lunaToolsWriteTextToClipboard(text) {
     const UNSIGNED_NUMERIC_TOKEN_PATTERN_SOURCE = String.raw`(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d*)?|\.\d+)(?:[eE][+\-\u2212\uFE63\uFF0D]?\d+)?`;
     const NUMERIC_TOKEN_PATTERN_SOURCE = String.raw`[+\-\u2212\uFE63\uFF0D]?${UNSIGNED_NUMERIC_TOKEN_PATTERN_SOURCE}`;
     const NUMERIC_TOKEN_START_BOUNDARY_SOURCE = String.raw`(?<![\d.,eE+\-\u2212\uFE63\uFF0D/×xX±∓\u2010-\u2015~～])`;
-    const DIGITAL_PERIOD_SOURCE = String.raw`(?:(?<amount>${NUMERIC_TOKEN_PATTERN_SOURCE})[^\S\r\n\u2028\u2029]*)?(?<unit>밀리초|ms|초|분|시간)`;
-    const DIGITAL_PERIOD_PREFIX = new RegExp(String.raw`${DIGITAL_PERIOD_SOURCE}[^\S\r\n\u2028\u2029]*당[^\S\r\n\u2028\u2029]*$`, 'u');
-    const DIGITAL_PERIOD_SUFFIX = new RegExp(String.raw`^[^\S\r\n\u2028\u2029]*[/⁄∕][^\S\r\n\u2028\u2029]*${DIGITAL_PERIOD_SOURCE}(?![\p{L}\p{M}\p{N}_])`, 'u');
+    const PERIOD_SOURCE = String.raw`(?:(?<amount>${NUMERIC_TOKEN_PATTERN_SOURCE})[^\S\r\n\u2028\u2029]*)?(?<unit>밀리초|ms|초|분|시간)`;
+    const PERIOD_PREFIX = new RegExp(String.raw`${PERIOD_SOURCE}[^\S\r\n\u2028\u2029]*당[^\S\r\n\u2028\u2029]*$`, 'u');
+    const DIGITAL_PERIOD_SUFFIX = new RegExp(String.raw`^[^\S\r\n\u2028\u2029]*[/⁄∕][^\S\r\n\u2028\u2029]*${PERIOD_SOURCE}(?![\p{L}\p{M}\p{N}_])`, 'u');
     const DIGITAL_ENGLISH_PERIOD_SUFFIX = /^[^\S\r\n]*(?:[/⁄∕][^\S\r\n]*(?:s|secs?|seconds?)|per[^\S\r\n]+(?:secs?|seconds?))(?![\p{L}\p{M}\p{N}_])/iu;
     const KOREAN_SPEED_PREFIX = /(?<![\p{L}\p{M}\p{N}_])(시속|초속)[^\S\r\n\u2028\u2029]*$/u;
     const KOREAN_SPEED_UNIT_CODES = new Map([
@@ -1896,7 +1896,7 @@ async function lunaToolsWriteTextToClipboard(text) {
         String.raw`^[^\S\r\n]*(?:[/⁄∕]|per\b)[^\S\r\n]*(${NUMERIC_TOKEN_PATTERN_SOURCE})`, 'iu'
     );
     const DIGITAL_TRAILING_PERIOD = new RegExp(
-        String.raw`^[^\S\r\n\u2028\u2029]+${DIGITAL_PERIOD_SOURCE}[^\S\r\n\u2028\u2029]*당(?![\p{L}\p{M}\p{N}_])(?![^\S\r\n\u2028\u2029]*[+\-−.\d])`, 'u'
+        String.raw`^[^\S\r\n\u2028\u2029]+${PERIOD_SOURCE}[^\S\r\n\u2028\u2029]*당(?![\p{L}\p{M}\p{N}_])(?![^\S\r\n\u2028\u2029]*[+\-−.\d])`, 'u'
     );
     const DAY_IN_MILLISECONDS = 24 * 60 * 60 * 1000;
     const UNCONSUMED_UNIT_SUFFIX = /^\s*(?:[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻]|\^\s*[+\-−]?\s*\d|(?:[\/⁄∕·⋅*×]|per\b)\s*(?:[\p{L}µμ°Ω%]|\())/iu;
@@ -1934,11 +1934,17 @@ async function lunaToolsWriteTextToClipboard(text) {
     // Each operand may repeat its currency (100 USD ± 2 USD). Reject the
     // whole expression instead of discarding the first amount and returning
     // the second one. Keep this separate from clock-time punctuation rules.
+    // A shorter symbol match must not bypass the compound-amount checks on
+    // "$10 CAD × 2", "USD $10 - USD $20" or "10 USD to 20 USD".
+    const ISO_CURRENCY_SOURCE = `(?:${Object.keys(Config.CURRENCY_FLAGS).join('|')})`;
+    const CURRENCY_OPERATOR_SOURCE = String.raw`(?:${COMPOUND_NUMERIC_OPERATOR_PATTERN_SOURCE}|:|\bto\b)`;
+    const CURRENCY_SIGN_PREFIX = String.raw`(?:[+\-\u2212\uFE63\uFF0D][\t\p{Zs}]*)?`;
+    const CURRENCY_OPERAND_PREFIX = String.raw`(?:${CURRENCY_SIGN_PREFIX}${CURRENCY_CONTEXT_TOKEN_PATTERN_SOURCE}[\t\p{Zs}]*(?:${CURRENCY_SIGN_PREFIX}[$＄£￡¥￥₩€₹₺₱₪฿][\t\p{Zs}]*)?)?`;
     const CURRENCY_COMPOUND_LEFT_CONTEXT_REGEX = new RegExp(
-        `(?:${NUMERIC_CONTEXT_VALUE_PATTERN_SOURCE})\\s*(?:${CURRENCY_CONTEXT_TOKEN_PATTERN_SOURCE}\\s*)?(?:${CURRENCY_QUALIFIER_SOURCE}\\s*)?(?:${COMPOUND_NUMERIC_OPERATOR_PATTERN_SOURCE}|:)\\s*(?:${CURRENCY_CONTEXT_TOKEN_PATTERN_SOURCE}\\s*)?$`, 'iu'
+        String.raw`(?:${NUMERIC_CONTEXT_VALUE_PATTERN_SOURCE})\s*(?:${CURRENCY_CONTEXT_TOKEN_PATTERN_SOURCE}\s*)?(?:${CURRENCY_QUALIFIER_SOURCE}\s*)?${CURRENCY_OPERATOR_SOURCE}\s*${CURRENCY_OPERAND_PREFIX}$`, 'iu'
     );
     const CURRENCY_COMPOUND_RIGHT_CONTEXT_REGEX = new RegExp(
-        `^\\s*(?:${COMPOUND_NUMERIC_OPERATOR_PATTERN_SOURCE}|:)\\s*(?:${CURRENCY_CONTEXT_TOKEN_PATTERN_SOURCE}\\s*)?[+\\-\\u2212\\uFE63\\uFF0D]?(?:${NUMERIC_CONTEXT_VALUE_PATTERN_SOURCE})`, 'iu'
+        String.raw`^\s*(?:${ISO_CURRENCY_SOURCE}[\t\p{Zs}]*)?${CURRENCY_OPERATOR_SOURCE}\s*${CURRENCY_OPERAND_PREFIX}[+\-\u2212\uFE63\uFF0D]?(?:${NUMERIC_CONTEXT_VALUE_PATTERN_SOURCE})`, 'iu'
     );
     const LEADING_NUMERIC_SIGN_REGEX = /^[+\-\u2212\uFE63\uFF0D]/u;
     const NUMERIC_VALUE_BEFORE_SIGN_REGEX = new RegExp(
@@ -2040,28 +2046,42 @@ async function lunaToolsWriteTextToClipboard(text) {
     const UTC_OFFSET_SOURCE = String.raw`(?:UTC|GMT)[+\-\u2212\uFE63\uFF0D]\d{1,2}(?::?\d{2})?`;
     const TIME_ZONE_SOURCE = String.raw`${UTC_OFFSET_SOURCE}|${ZONE_ABBREVIATIONS}|\b(?:Pacific|Mountain|Central|Eastern|Atlantic|Alaska|Hawaii|Greenwich Mean|Coordinated Universal)(?: Standard| Daylight| European)? Time\b`;
     const CLOCK_AM_PM_SOURCE = String.raw`a\.?m\.?|p\.?m\.?`;
+    const KOREAN_CLOCK_SUFFIX = String.raw`시(?:[\t\p{Zs}]*\d{1,2}분(?:[\t\p{Zs}]*\d{1,2}초)?)?`;
+    const CLOCK_DIGITS = String.raw`\d{1,2}(?:${KOREAN_CLOCK_SUFFIX}|(?::\d{2}){0,2})`;
     // An endpoint after a joined hyphen can include its own date. Use the
     // same date grammar without introducing capturing groups in the lookahead.
     const JOINED_RANGE_DATE_SOURCE = `(?:(?:${getCalendarDateSource(false)})${DATE_CLOCK_SEPARATOR})?`;
-    const JOINED_TIME_RANGE_SEPARATOR_SOURCE = String.raw`[-\u2212\uFE63\uFF0D](?=${JOINED_RANGE_DATE_SOURCE}(?:at\s+)?(?:(?:오전|오후)\s*)?\d{1,2}(?::\d{2}){0,2}(?:\s*(?:${CLOCK_AM_PM_SOURCE}))?\s+(?:${TIME_ZONE_SOURCE})(?![\p{L}\p{M}\p{N}\p{Pc}]))`;
+    const JOINED_TIME_RANGE_SEPARATOR_SOURCE = String.raw`[-\u2212\uFE63\uFF0D](?=${JOINED_RANGE_DATE_SOURCE}(?:at\s+)?(?:(?:오전|오후)\s*)?${CLOCK_DIGITS}(?:\s*(?:${CLOCK_AM_PM_SOURCE}))?\s+(?:${TIME_ZONE_SOURCE})(?![\p{L}\p{M}\p{N}\p{Pc}]))`;
     const TIME_RANGE_SEPARATOR = /^(?:[^\S\r\n\u2028\u2029]*[-\u2212\uFE63\uFF0D\u2010-\u2015~～][^\S\r\n\u2028\u2029]*|[^\S\r\n\u2028\u2029]+to[^\S\r\n\u2028\u2029]+)/iu;
     const CLOCK_LIST_ITEM_SEPARATOR = /^(?:[\t\p{Zs}]*[\r\n\u2028\u2029])+[\t\p{Zs}]*[-\u2010-\u2015][\t\p{Zs}]+/u;
     // A dash joined to a time zone must either begin a complete time range
     // or be consumed as part of a numeric UTC/GMT offset.
     const IMMEDIATE_TIME_RANGE_SEPARATOR_SOURCE = String.raw`(?:[\u2010-\u2015~～]|[-\u2212\uFE63\uFF0D](?=[^\S\r\n\u2028\u2029])|${JOINED_TIME_RANGE_SEPARATOR_SOURCE})`;
     const IMMEDIATE_TIME_RANGE_SEPARATOR = new RegExp('^' + IMMEDIATE_TIME_RANGE_SEPARATOR_SOURCE, 'iu');
-    const CLOCK_WITH_ZONE_SOURCE =
+    const CLOCK_BODY_SOURCE =
         '(?:at\\s+)?' +
         '(?:(오전|오후)\\s*)?' +
-        '(\\d{1,2})(?::(\\d{2}))?(?::(\\d{2}))?' +
-        `(?:\\s*(${CLOCK_AM_PM_SOURCE}))?` +
+        String.raw`(\d{1,2})(?:(${KOREAN_CLOCK_SUFFIX})|(?::(\d{2}))?(?::(\d{2}))?)` +
+        `(?:\\s*(${CLOCK_AM_PM_SOURCE}))?`;
+    const CLOCK_ZONE_SUFFIX =
         `\\s+((?:UTC|GMT)(?=${JOINED_TIME_RANGE_SEPARATOR_SOURCE})|${TIME_ZONE_SOURCE})` +
         '(?:\\s+Time)?' +
         // Do not truncate unsupported fractional offsets such as UTC+9.5
         // or GMT+5,5 to whole hours. Sentence punctuation stays valid.
         '(?:(?![\\p{L}\\p{M}\\p{N}\\p{Pc}\\/×xX+\\-\\u2212\\uFE63\\uFF0D\\u2010-\\u2015~～]|:\\d|[.,]+\\d)' +
         '|(?=' + IMMEDIATE_TIME_RANGE_SEPARATOR_SOURCE + '))';
-    const TIME_EXPRESSION_SOURCE = `(?:(?:${CALENDAR_DATE_SOURCE})${DATE_CLOCK_SEPARATOR})?${CLOCK_WITH_ZONE_SOURCE}`;
+    const CLOCK_WITH_ZONE_SOURCE = CLOCK_BODY_SOURCE + CLOCK_ZONE_SUFFIX;
+    const OPTIONAL_CLOCK_DATE = `(?:(?:${CALENDAR_DATE_SOURCE})${DATE_CLOCK_SEPARATOR})?`;
+    const TIME_EXPRESSION_SOURCE = OPTIONAL_CLOCK_DATE + CLOCK_WITH_ZONE_SOURCE;
+    // In "9 AM – 11 AM PT" or "23:00–01:00 UTC", only the end has a zone.
+    // Require clock markers to avoid turning dates or quantities into times.
+    // Leave the endpoint in the input for the existing range and DST logic.
+    const SHARED_ZONE_AHEAD =
+        String.raw`(?<=:\d{2}|\d[시분초]|${CLOCK_AM_PM_SOURCE}|(?:오전|오후)[\t\p{Zs}]*\d{1,2})` +
+        String.raw`(?=${TIME_RANGE_SEPARATOR.source.slice(1)}(?:at[\t\p{Zs}]+)?(?:(?:오전|오후)[\t\p{Zs}]*)?${CLOCK_DIGITS}(?:[\t\p{Zs}]*(?:${CLOCK_AM_PM_SOURCE}))?[\t\p{Zs}]+(?:${TIME_ZONE_SOURCE})(?![\p{L}\p{M}\p{N}\p{Pc}]))`;
+    const CLOCK_ENTRY_BODY = CLOCK_BODY_SOURCE + `(?:${CLOCK_ZONE_SUFFIX}|${SHARED_ZONE_AHEAD})`;
+    const CLOCK_ENTRY_SOURCE = OPTIONAL_CLOCK_DATE + CLOCK_ENTRY_BODY;
+    const CLOCK_CAPTURE_COUNT = 7;
 
     const REGEXES = {
         KOREAN_NUMERALS_REGEX_G: new RegExp(Object.keys(Config.KOREAN_NUMERALS_MAP).join('|'), 'gu'),
@@ -2073,15 +2093,16 @@ async function lunaToolsWriteTextToClipboard(text) {
         PURE_NUMBER_REGEX: new RegExp(`^(?:${NUMERIC_TOKEN_PATTERN_SOURCE})$`, 'iu'),
         TIME_EXTRACTION_PATTERN: new RegExp(
             NUMERIC_TOKEN_START_BOUNDARY_SOURCE + String.raw`(?!\s)(?<![\p{L}\p{M}\p{N}\p{Pc}])(?<!\d:)` +
-            TIME_EXPRESSION_SOURCE, 'giu'
+            CLOCK_ENTRY_SOURCE, 'giu'
         ),
+        NEXT_LIST_CLOCK: new RegExp(CLOCK_ENTRY_SOURCE, 'iyu'),
         NEXT_RANGE_CLOCK: new RegExp(TIME_EXPRESSION_SOURCE, 'iyu'),
         DATE_AFTER_CLOCK: new RegExp(`^${POST_CLOCK_SEPARATOR}${POST_CLOCK_CALENDAR}`, 'iu'),
         WRAPPED_DATE_AFTER_CLOCK: new RegExp(
             String.raw`^(?:${POST_CLOCK_SEPARATOR})?\([\t\p{Zs}]*${POST_CLOCK_CALENDAR}[\t\p{Zs}]*\)`, 'iu'
         ),
         DATE_BETWEEN_CLOCKS: new RegExp(
-            `^(?<calendar>${POST_CLOCK_SEPARATOR}${POST_CLOCK_CALENDAR})${DATE_CLOCK_SEPARATOR}${CLOCK_WITH_ZONE_SOURCE}`, 'iu'
+            `^(?<calendar>${POST_CLOCK_SEPARATOR}${POST_CLOCK_CALENDAR})${DATE_CLOCK_SEPARATOR}${CLOCK_ENTRY_BODY}`, 'iu'
         ),
         TZ_OFFSET_REGEX: /^(?:GMT|UTC)([+-])(\d{1,2})(?:(:)?(\d{2}))?$/i,
     };
@@ -2549,9 +2570,17 @@ async function lunaToolsWriteTextToClipboard(text) {
             return REGEXES.DATE_AFTER_CLOCK.exec(between.groups.calendar);
         },
 
+        _clockParts(match) {
+            const [koreanAmPm, hour, suffix, minute, second, amPm, zone] = match.slice(-CLOCK_CAPTURE_COUNT);
+            if (!suffix) return [koreanAmPm, hour, minute, second, amPm, zone];
+            // Both "9시 30분" and "9:30" carry an explicit time marker.
+            const [mm = '00', ss] = suffix.match(/\d+/gu) || [];
+            return [koreanAmPm, hour, mm, ss, amPm, zone];
+        },
+
         _isBarePintClock(match, hasDate) {
-            const [koreanAmPm, , minute, , amPm, zone] = match.slice(-6);
-            return zone.toUpperCase() === 'PT' && zone !== 'PT' &&
+            const [koreanAmPm, , minute, , amPm, zone] = this._clockParts(match);
+            return zone?.toUpperCase() === 'PT' && zone !== 'PT' &&
                 !(hasDate || koreanAmPm || minute || amPm);
         },
 
@@ -2567,8 +2596,8 @@ async function lunaToolsWriteTextToClipboard(text) {
                 REGEXES.TIME_EXTRACTION_PATTERN.lastIndex = match.index + match[0].length;
                 rangeContext = null;
                 let originalMatch = match[0];
-                let dateParts = match.slice(1, -6);
-                let [koreanAmPmStr, hourStr, minuteStr, secondStr, ampmStr, tzStr] = match.slice(-6);
+                let dateParts = match.slice(1, -CLOCK_CAPTURE_COUNT);
+                let [koreanAmPmStr, hourStr, minuteStr, secondStr, ampmStr, tzStr] = this._clockParts(match);
                 if (previousRange?.sharedTrailingDate) {
                     originalMatch += previousRange.sharedTrailingDate;
                     REGEXES.TIME_EXTRACTION_PATTERN.lastIndex += previousRange.sharedTrailingDate.length;
@@ -2597,6 +2626,19 @@ async function lunaToolsWriteTextToClipboard(text) {
                     REGEXES.NEXT_RANGE_CLOCK.lastIndex = REGEXES.TIME_EXTRACTION_PATTERN.lastIndex + rangeSeparator[0].length;
                     nextRangeClock = REGEXES.NEXT_RANGE_CLOCK.exec(inputText);
                 }
+                const sharesZone = !tzStr;
+                if (sharesZone) {
+                    if (!nextRangeClock) continue;
+                    const [endKorean, , endMinute, , endAmPm, endZone] = this._clockParts(nextRangeClock);
+                    // One AM/PM marker alone doesn't identify both half-days.
+                    if (!(koreanAmPmStr || minuteStr || ampmStr) || !(endKorean || endMinute || endAmPm) ||
+                        Boolean(koreanAmPmStr || ampmStr) !== Boolean(endKorean || endAmPm)) {
+                        REGEXES.TIME_EXTRACTION_PATTERN.lastIndex = nextRangeClock.index + nextRangeClock[0].length;
+                        continue;
+                    }
+                    tzStr = endZone;
+                    originalMatch += ' ' + tzStr;
+                }
                 if (nextRangeClock) {
                     // Keep the next clock attached even if this endpoint is
                     // invalid. Its missing date cannot then default to today.
@@ -2605,7 +2647,7 @@ async function lunaToolsWriteTextToClipboard(text) {
                     // Pass the date forward as inherited so midnight rollover
                     // is still resolved against the actual first instant.
                     if (!previousRange && !dateParts.some(Boolean) &&
-                        !nextRangeClock.slice(1, -6).some(Boolean)) {
+                        !nextRangeClock.slice(1, -CLOCK_CAPTURE_COUNT).some(Boolean)) {
                         const rangeTail = inputText.slice(nextRangeClock.index + nextRangeClock[0].length);
                         const trailingDate = this._readDateAfterClock(rangeTail);
                         if (trailingDate) {
@@ -2618,7 +2660,7 @@ async function lunaToolsWriteTextToClipboard(text) {
                 // A bare lowercase pt with no clock or date context is a pint.
                 // Keep lowercase timezone spellings in explicitly timed ranges.
                 if (previousRange?.firstInstant === undefined && this._isBarePintClock(match, hasWrittenDate) &&
-                    (!nextRangeClock || this._isBarePintClock(nextRangeClock, nextRangeClock.slice(1, -6).some(Boolean)))) {
+                    (!nextRangeClock || this._isBarePintClock(nextRangeClock, nextRangeClock.slice(1, -CLOCK_CAPTURE_COUNT).some(Boolean)))) {
                     rangeContext = null;
                     continue;
                 }
@@ -2627,8 +2669,8 @@ async function lunaToolsWriteTextToClipboard(text) {
                 let startsAnotherEntry = false;
                 const listItemSeparator = !nextRangeClock && CLOCK_LIST_ITEM_SEPARATOR.exec(rightContext);
                 if (listItemSeparator) {
-                    REGEXES.NEXT_RANGE_CLOCK.lastIndex = REGEXES.TIME_EXTRACTION_PATTERN.lastIndex + listItemSeparator[0].length;
-                    startsAnotherEntry = REGEXES.NEXT_RANGE_CLOCK.test(inputText);
+                    REGEXES.NEXT_LIST_CLOCK.lastIndex = REGEXES.TIME_EXTRACTION_PATTERN.lastIndex + listItemSeparator[0].length;
+                    startsAnotherEntry = REGEXES.NEXT_LIST_CLOCK.test(inputText);
                 }
                 if ((!previousRange && COMPOUND_NUMERIC_LEFT_CONTEXT_REGEX.test(leftContext)) ||
                     (!nextRangeClock && !startsAnotherEntry && (IMMEDIATE_TIME_RANGE_SEPARATOR.test(rightContext) ||
@@ -2894,8 +2936,13 @@ async function lunaToolsWriteTextToClipboard(text) {
                     };
                 }
 
+                // A start that borrowed its zone is valid only if the end is
+                // valid too (e.g. it must not fall in a spring-forward gap).
+                if (previousRange?.pendingResults) results.push(...previousRange.pendingResults);
+                const output = sharesZone ? [] : results;
+                if (sharesZone) rangeContext.pendingResults = output;
                 for (const { instant, offset } of instants) {
-                    results.push({
+                    output.push({
                         date: new Date(instant),
                         start: match.index,
                         end: match.index + match[0].length,
@@ -3207,6 +3254,24 @@ async function lunaToolsWriteTextToClipboard(text) {
             text,
             { allowLeadingCurrencySymbol = false, currencyToken = '' } = {}
         ) {
+            // Preserve an explicit currency code when a sign separates it
+            // from its symbol (CAD -$10, CNY −¥500). Keep the original span.
+            if (allowLeadingCurrencySymbol) {
+                const signedSymbol = /^[\t\p{Zs}]*([+\-\u2212\uFE63\uFF0D])[\t\p{Zs}]*([$＄¥￥])[\t\p{Zs}]*/u.exec(text);
+                if (signedSymbol) {
+                    const codes = /[¥￥]/u.test(signedSymbol[2]) ? YEN_SYMBOL_CODES : DOLLAR_SYMBOL_CODES;
+                    if (codes.includes(currencyToken.toUpperCase())) {
+                        const offset = signedSymbol[0].length;
+                        const amount = TextExtractor._extractLeadingAmountCandidate(text.slice(offset), { currencyToken });
+                        if (!amount || amount.startOffset !== 0 || LEADING_NUMERIC_SIGN_REGEX.test(amount.amountText)) return null;
+                        return {
+                            amountText: signedSymbol[1] + amount.amountText,
+                            startOffset: signedSymbol[0].indexOf(signedSymbol[1]),
+                            endOffset: offset + amount.endOffset
+                        };
+                    }
+                }
+            }
             const source = TextExtractor._getCurrencyAmountPatternSource();
             const grammarAwareSource = TextExtractor._getCurrencyAmountPatternSource({ lazyKoreanNumber: true });
             const optionalSymbolPrefix = allowLeadingCurrencySymbol
@@ -3631,19 +3696,31 @@ async function lunaToolsWriteTextToClipboard(text) {
                 physicalUnitRangesToIgnore: TextExtractor._getPhysicalUnitCurrencyRanges([details])
             };
         },
-        _getDigitalPeriodSeconds: function(period) {
+        _getPeriodSeconds: function(period) {
             const { amount, unit } = period.groups;
             const duration = amount === undefined ? 1 : Utils.parseFloatLenient(amount);
             if (duration === null || duration <= 0) return null;
-            if (unit === '초') return duration;
-            if (unit === '밀리초' || unit === 'ms') return duration / 1000;
-            return null;
+            const seconds = unit === '시간' ? duration * 3600 : unit === '분' ? duration * 60 :
+                unit === '밀리초' || unit === 'ms' ? duration / 1000 : duration;
+            return Number.isFinite(seconds) && seconds > 0 ? seconds : null;
+        },
+        _isValidPeriodPrefix: function(text, prefix) {
+            const left = text.slice(0, prefix.index);
+            const amount = prefix.groups.amount;
+            // 끊긴 숫자, 범위 또는 복합 시간에서 마지막 숫자만 분모로 사용하지 않습니다.
+            if ((!amount && /[\p{L}\p{M}\p{N}_]$/u.test(left)) ||
+                /\d[.,]?$/u.test(left) ||
+                /\d[^\S\r\n]*(?:시간|분|초|ms)[^\S\r\n]*(?:[–—~～-][^\S\r\n]*)?$/u.test(left)) return false;
+            if (amount && TextExtractor._isCompoundNumericCandidate(text, {
+                amountText: amount, startOffset: prefix.index, endOffset: prefix.index + amount.length
+            })) return false;
+            return true;
         },
         _extractDigitalUnit: function(text, match, value, unit) {
             const before = text.slice(0, match.index);
             const end = match.index + match[0].length;
             const after = text.slice(end);
-            const prefix = before.trimEnd().endsWith('당') ? DIGITAL_PERIOD_PREFIX.exec(before) : null;
+            const prefix = before.trimEnd().endsWith('당') ? PERIOD_PREFIX.exec(before) : null;
             const slashPeriod = DIGITAL_PERIOD_SUFFIX.exec(after);
             const suffix = slashPeriod || DIGITAL_TRAILING_PERIOD.exec(after);
             const englishSuffix = DIGITAL_ENGLISH_PERIOD_SUFFIX.exec(after);
@@ -3656,22 +3733,12 @@ async function lunaToolsWriteTextToClipboard(text) {
             let unitInfo = unit;
             const period = prefix || suffix;
             if (period || englishSuffix) {
-                const seconds = period ? TextExtractor._getDigitalPeriodSeconds(period) : 1;
+                const seconds = period ? TextExtractor._getPeriodSeconds(period) : 1;
                 if (englishSuffix && (suffix || (prefix && seconds !== 1) || unit.category !== 'digital_storage')) return null;
                 if (seconds === null || seconds <= 0) return null;
-                if (prefix && suffix && (seconds !== 1 || TextExtractor._getDigitalPeriodSeconds(suffix) !== 1)) return null;
+                if (prefix && suffix && (seconds !== 1 || TextExtractor._getPeriodSeconds(suffix) !== 1)) return null;
 
-                if (prefix) {
-                    const left = before.slice(0, prefix.index);
-                    const amount = prefix.groups.amount;
-                    // 끊긴 숫자, 범위 또는 복합 시간에서 마지막 숫자만 분모로 사용하지 않습니다.
-                    if ((!amount && /[\p{L}\p{M}\p{N}_]$/u.test(left)) ||
-                        /\d[.,]?$/u.test(left) ||
-                        /\d[^\S\r\n]*(?:시간|분|초|ms)[^\S\r\n]*(?:[–—~～-][^\S\r\n]*)?$/u.test(left)) return null;
-                    if (amount && TextExtractor._isCompoundNumericCandidate(text, {
-                        amountText: amount, startOffset: prefix.index, endOffset: prefix.index + amount.length
-                    })) return null;
-                }
+                if (prefix && !TextExtractor._isValidPeriodPrefix(text, prefix)) return null;
                 if (slashPeriod && /^[^\S\r\n]*\d+(?:\.\d+)?[^\S\r\n]*(?:밀리초|ms|초|분|시간)/u.test(remainder)) return null;
 
                 if (unit.category === 'digital_storage') {
@@ -3778,18 +3845,37 @@ async function lunaToolsWriteTextToClipboard(text) {
                         if (digital) {
                             details = TextExtractor._extractDigitalUnit(trimmedText, match, value, unit);
                         } else {
-                            const speedPrefix = unit.category === 'length'
-                                ? KOREAN_SPEED_PREFIX.exec(trimmedText.slice(0, match.index)) : null;
+                            const before = unit.category === 'length' || unit.category === 'speed'
+                                ? trimmedText.slice(0, match.index) : '';
+                            const period = before.trimEnd().endsWith('당') ? PERIOD_PREFIX.exec(before) : null;
+                            const speedPrefix = unit.category === 'length' ? KOREAN_SPEED_PREFIX.exec(before) : null;
                             const speedCode = speedPrefix && KOREAN_SPEED_UNIT_CODES.get(`${speedPrefix[1]}:${unit.names[0]}`);
-                            const unitInfo = speedPrefix
+                            let unitInfo = speedPrefix
                                 ? Config.UNIT_CONVERSION_CONFIG.speed.find(candidate => candidate.names[0] === speedCode)
                                 : unit;
                             if (!unitInfo) continue;
+                            let originalUnit = speedPrefix ? speedCode : unitStr.trim();
+                            if (period && unit.category === 'speed') {
+                                // Accept a repeated denominator only if the two periods agree.
+                                const unitSeconds = unit.names[0] === 'm/s' ? 1 : 3600;
+                                if (TextExtractor._getPeriodSeconds(period) !== unitSeconds ||
+                                    !TextExtractor._isValidPeriodPrefix(trimmedText, period)) continue;
+                            } else if (period) {
+                                const seconds = TextExtractor._getPeriodSeconds(period);
+                                if (!seconds || !TextExtractor._isValidPeriodPrefix(trimmedText, period)) continue;
+                                // Convert distance per period to speed without emitting length outputs.
+                                const metres = unit.names[0] === 'mile' ? 1609.344 : unit.to_base_unit_factor;
+                                const toMph = unit.names[0] === 'km';
+                                const factor = (metres / seconds) * 3.6 / (toMph ? 1.609344 : 1);
+                                unitInfo = { category: 'speed', target_unit_code: toMph ? 'mph' : 'km/h', factor };
+                                originalUnit += `/${period.groups.amount || ''}${period.groups.unit}`;
+                            }
                             const expressionEnd = match.index + match[0].length;
                             details = {
                                 value, unitInfo, expressionEnd,
-                                originalText: speedPrefix ? trimmedText.slice(speedPrefix.index, expressionEnd) : originalMatchedSegment,
-                                originalUnit: speedPrefix ? speedCode : unitStr.trim()
+                                originalText: speedPrefix || period
+                                    ? trimmedText.slice((speedPrefix || period).index, expressionEnd) : originalMatchedSegment,
+                                originalUnit
                             };
                         }
                         if (details) {

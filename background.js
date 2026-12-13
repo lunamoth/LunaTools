@@ -30,8 +30,9 @@ const BADGE_ALERT_THRESHOLD = 100;
 const CURRENCY_CODE_REGEX = /^[A-Z]{3}$/;
 const MAX_OPEN_TABS_PER_MESSAGE = 100;
 const MAX_OPEN_TABS_REQUEST_URLS = 1000;
-const MAX_OPEN_TABS_REQUEST_PAYLOAD_CHARS = 200000;
 const MAX_OPEN_TAB_URL_LENGTH = 2048;
+// A full selection of 100 individually valid URLs must fit in one message.
+const MAX_OPEN_TABS_REQUEST_PAYLOAD_CHARS = MAX_OPEN_TABS_PER_MESSAGE * MAX_OPEN_TAB_URL_LENGTH;
 const SAFE_WEB_PROTOCOLS = new Set(['http:', 'https:']);
 const URL_CONTROL_CHARACTER_REGEX = /[\u0000-\u001F\u007F]/u;
 const HOSTNAME_LABEL_REGEX = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
