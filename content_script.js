@@ -1767,6 +1767,9 @@ async function lunaToolsWriteTextToClipboard(text) {
         },
         CATEGORY_BASE_UNITS: { length: 'm', mass: 'kg', volume: 'L', area: 'm²' },
         CURRENCY_PATTERNS: [
+            // NT$ must not fall through to USD. RMB uses the existing CNY rate.
+            { code: 'TWD', regex: /(?:NT|TW)[\t\p{Zs}]*[$＄]|TWD|(?:대만|타이완)[\t\p{Zs}]*달러/giu },
+            { code: 'CNY', regex: /RMB|人民[币幣]/giu },
             // 국가 접두사가 붙은 통화 기호를 일반 $·¥보다 구체적인 후보로 인식합니다.
             // 기호 사이의 가로 공백은 허용하되 다른 줄의 금액과 합치지 않습니다.
             { code: 'CAD', regex: /캐나다\s*달러|캐나다달러|CA[^\S\r\n\u2028\u2029]*[\$＄]|C[\$＄]|CAD/giu }, { code: 'AUD', regex: /호주\s*달러|호주달러|AU[^\S\r\n\u2028\u2029]*[\$＄]|A[\$＄]|AUD/giu }, { code: 'CHF', regex: /스위스\s*프랑|스위스프랑|CHF|SFr\./giu }, { code: 'SGD', regex: /싱가포르\s*달러|싱가포르달러|SG[^\S\r\n\u2028\u2029]*[\$＄]|S[\$＄]|SGD/giu }, { code: 'HKD', regex: /홍콩\s*달러|홍콩달러|HK[^\S\r\n\u2028\u2029]*[\$＄]|HKD/giu }, { code: 'NZD', regex: /뉴질랜드\s*달러|뉴질랜드달러|NZ[^\S\r\n\u2028\u2029]*[\$＄]|NZD/giu }, { code: 'MXN', regex: /멕시코\s*페소|멕시코페소|(?:Mex|MX)[^\S\r\n\u2028\u2029]*[\$＄]|MXN/giu }, { code: 'BRL', regex: /브라질\s*헤알|헤알|R[\$＄]|BRL/giu }, { code: 'PHP', regex: /필리핀\s*페소|필리핀페소|₱|PHP/giu }, { code: 'MYR', regex: /말레이시아\s*링깃|링깃|RM|MYR/giu }, { code: 'GBP', regex: /파운드\s*스털링|영국\s*파운드|GBP\s*[£￡]|[£￡]\s*GBP/giu }, { code: 'JPY', regex: /일본\s*엔화|일본\s*엔|엔화|엔|円|JP[^\S\r\n\u2028\u2029]*[¥￥]|[¥￥]|JPY/giu }, { code: 'EUR', regex: /유로|€|EUR/giu }, { code: 'CNY', regex: /중국\s*위안화|중국\s*위안|위안화|위안|CN[^\S\r\n\u2028\u2029]*[¥￥]|元|CNY|인민폐|런민비/giu }, { code: 'KRW', regex: /원|₩|KRW|한국\s*원|대한민국\s*원/giu }, { code: 'INR', regex: /인도\s*루피|인도루피|루피(?!아)|₹|Rs\.?|INR/giu }, { code: 'TRY', regex: /터키\s*리라|튀르키예\s*리라|리라|₺|TRY/giu }, { code: 'IDR', regex: /인도네시아\s*루피아|루피아|Rp|IDR/giu }, { code: 'PLN', regex: /폴란드\s*즐로티|즐로티|zł|PLN/giu }, { code: 'ILS', regex: /이스라엘\s*셰켈|셰켈|₪|ILS/giu }, { code: 'THB', regex: /태국\s*바트|바트|밧|฿|THB/giu }, { code: 'SEK', regex: /스웨덴\s*크로나|스웨덴크로나|SEK(?:kr)?|(?:krSEK)/giu }, { code: 'NOK', regex: /노르웨이\s*크로나|노르웨이크로나|NOK(?:kr)?|(?:krNOK)/giu }, { code: 'DKK', regex: /덴마크\s*크로나|덴마크크로나|DKK(?:kr)?|(?:krDKK)/giu }, { code: 'ISK', regex: /아이슬란드\s*크로나|아이슬란드크로나|ISK(?:kr)?|(?:krISK)/giu }, 
@@ -1886,7 +1889,8 @@ async function lunaToolsWriteTextToClipboard(text) {
     const PERIOD_PREFIX = new RegExp(String.raw`${PERIOD_SOURCE}[^\S\r\n\u2028\u2029]*당[^\S\r\n\u2028\u2029]*$`, 'u');
     const DIGITAL_PERIOD_SUFFIX = new RegExp(String.raw`^[^\S\r\n\u2028\u2029]*[/⁄∕][^\S\r\n\u2028\u2029]*${PERIOD_SOURCE}(?![\p{L}\p{M}\p{N}_])`, 'u');
     const DIGITAL_ENGLISH_PERIOD_SUFFIX = /^[^\S\r\n]*(?:[/⁄∕][^\S\r\n]*(?:s|secs?|seconds?)|per[^\S\r\n]+(?:secs?|seconds?))(?![\p{L}\p{M}\p{N}_])/iu;
-    const KOREAN_SPEED_PREFIX = /(?<![\p{L}\p{M}\p{N}_])(시속|초속)[^\S\r\n\u2028\u2029]*$/u;
+    const KOREAN_SPEED_PREFIX = /(?<![\p{L}\p{M}\p{N}_])(시속|분속|초속)[^\S\r\n\u2028\u2029]*$/u;
+    const SPEED_PERIODS = { 시속: { seconds: 3600, label: 'h' }, 분속: { seconds: 60, label: 'min' }, 초속: { seconds: 1, label: 's' } };
     const KOREAN_SPEED_UNIT_CODES = new Map([
         ['시속:km', 'km/h'],
         ['시속:mile', 'mph'],
@@ -1908,8 +1912,8 @@ async function lunaToolsWriteTextToClipboard(text) {
     // 1억 ± 2만 원). Checking only plain digits loses that operand.
     const KOREAN_CURRENCY_GRAMMAR_SUFFIX_PATTERN_SOURCE = String.raw`(?:이었습니다|이었습니까|이었지만|이었으며|이었고|이었던|이었다|였습니다|였습니까|였지만|였으며|였고|였던|였다|입니다|입니까|이에요|예요|이라고|이라는|이라면|이라도|이어서|이므로|이고|이며|이지만|이면|인데|이다|라고|라는|라면|라도|라서|부터|까지|에서|에게|한테|께서|으로|처럼|만큼|마다|조차|마저|밖에|어치|짜리|가량|정도|수준|보다|은|는|이|가|을|를|의|에|께|로|와|과|도|만|쯤|당)`;
     const CURRENCY_CONTEXT_TOKEN_PATTERN_SOURCE = `(?:${Config.CURRENCY_PATTERNS.map(pattern => `(?:${pattern.regex.source})`).join('|')})`;
-    const YEN_SYMBOL_CODES = ['CNY', 'JPY'];
-    const DOLLAR_SYMBOL_CODES = ['USD', 'CAD', 'AUD', 'SGD', 'HKD', 'NZD', 'MXN'];
+    const YEN_SYMBOL_CODES = ['CNY', 'JPY', 'RMB'];
+    const DOLLAR_SYMBOL_CODES = ['USD', 'CAD', 'AUD', 'SGD', 'HKD', 'NZD', 'MXN', 'TWD'];
     const CURRENCY_QUALIFIER_SOURCE = String.raw`[\t\p{Zs}]*\([\t\p{Zs}]*(${[...YEN_SYMBOL_CODES, ...DOLLAR_SYMBOL_CODES].join('|')})[\t\p{Zs}]*\)`;
     const CURRENCY_QUALIFIER_REGEX = new RegExp(`^${CURRENCY_QUALIFIER_SOURCE}`, 'iu');
     // Korean numerals must end at a token boundary (or a complete currency
@@ -2051,7 +2055,9 @@ async function lunaToolsWriteTextToClipboard(text) {
     // An endpoint after a joined hyphen can include its own date. Use the
     // same date grammar without introducing capturing groups in the lookahead.
     const JOINED_RANGE_DATE_SOURCE = `(?:(?:${getCalendarDateSource(false)})${DATE_CLOCK_SEPARATOR})?`;
-    const JOINED_TIME_RANGE_SEPARATOR_SOURCE = String.raw`[-\u2212\uFE63\uFF0D](?=${JOINED_RANGE_DATE_SOURCE}(?:at\s+)?(?:(?:오전|오후)\s*)?${CLOCK_DIGITS}(?:\s*(?:${CLOCK_AM_PM_SOURCE}))?\s+(?:${TIME_ZONE_SOURCE})(?![\p{L}\p{M}\p{N}\p{Pc}]))`;
+    const FOLLOWING_ZONED_CLOCK = String.raw`${JOINED_RANGE_DATE_SOURCE}(?:at\s+)?(?:(?:오전|오후)\s*)?${CLOCK_DIGITS}(?:\s*(?:${CLOCK_AM_PM_SOURCE}))?\s+(?:${TIME_ZONE_SOURCE})(?![\p{L}\p{M}\p{N}\p{Pc}])`;
+    const JOINED_TIME_RANGE_SEPARATOR_SOURCE = String.raw`[-\u2212\uFE63\uFF0D](?=${FOLLOWING_ZONED_CLOCK})`;
+    const CLOCK_ALTERNATIVE_SEPARATOR = /^[\t\p{Zs}]*[/,(][\t\p{Zs}]*/u;
     const TIME_RANGE_SEPARATOR = /^(?:[^\S\r\n\u2028\u2029]*[-\u2212\uFE63\uFF0D\u2010-\u2015~～][^\S\r\n\u2028\u2029]*|[^\S\r\n\u2028\u2029]+to[^\S\r\n\u2028\u2029]+)/iu;
     const CLOCK_LIST_ITEM_SEPARATOR = /^(?:[\t\p{Zs}]*[\r\n\u2028\u2029])+[\t\p{Zs}]*[-\u2010-\u2015][\t\p{Zs}]+/u;
     // A dash joined to a time zone must either begin a complete time range
@@ -2069,7 +2075,8 @@ async function lunaToolsWriteTextToClipboard(text) {
         // Do not truncate unsupported fractional offsets such as UTC+9.5
         // or GMT+5,5 to whole hours. Sentence punctuation stays valid.
         '(?:(?![\\p{L}\\p{M}\\p{N}\\p{Pc}\\/×xX+\\-\\u2212\\uFE63\\uFF0D\\u2010-\\u2015~～]|:\\d|[.,]+\\d)' +
-        '|(?=' + IMMEDIATE_TIME_RANGE_SEPARATOR_SOURCE + '))';
+        '|(?=' + IMMEDIATE_TIME_RANGE_SEPARATOR_SOURCE + ')' +
+        String.raw`|(?=/[\t\p{Zs}]*${FOLLOWING_ZONED_CLOCK}))`;
     const CLOCK_WITH_ZONE_SOURCE = CLOCK_BODY_SOURCE + CLOCK_ZONE_SUFFIX;
     const OPTIONAL_CLOCK_DATE = `(?:(?:${CALENDAR_DATE_SOURCE})${DATE_CLOCK_SEPARATOR})?`;
     const TIME_EXPRESSION_SOURCE = OPTIONAL_CLOCK_DATE + CLOCK_WITH_ZONE_SOURCE;
@@ -2078,7 +2085,7 @@ async function lunaToolsWriteTextToClipboard(text) {
     // Leave the endpoint in the input for the existing range and DST logic.
     const SHARED_ZONE_AHEAD =
         String.raw`(?<=:\d{2}|\d[시분초]|${CLOCK_AM_PM_SOURCE}|(?:오전|오후)[\t\p{Zs}]*\d{1,2})` +
-        String.raw`(?=${TIME_RANGE_SEPARATOR.source.slice(1)}(?:at[\t\p{Zs}]+)?(?:(?:오전|오후)[\t\p{Zs}]*)?${CLOCK_DIGITS}(?:[\t\p{Zs}]*(?:${CLOCK_AM_PM_SOURCE}))?[\t\p{Zs}]+(?:${TIME_ZONE_SOURCE})(?![\p{L}\p{M}\p{N}\p{Pc}]))`;
+        String.raw`(?=${TIME_RANGE_SEPARATOR.source.slice(1)}${JOINED_RANGE_DATE_SOURCE}(?:at[\t\p{Zs}]+)?(?:(?:오전|오후)[\t\p{Zs}]*)?${CLOCK_DIGITS}(?:[\t\p{Zs}]*(?:${CLOCK_AM_PM_SOURCE}))?[\t\p{Zs}]+(?:${TIME_ZONE_SOURCE})(?![\p{L}\p{M}\p{N}\p{Pc}]))`;
     const CLOCK_ENTRY_BODY = CLOCK_BODY_SOURCE + `(?:${CLOCK_ZONE_SUFFIX}|${SHARED_ZONE_AHEAD})`;
     const CLOCK_ENTRY_SOURCE = OPTIONAL_CLOCK_DATE + CLOCK_ENTRY_BODY;
     const CLOCK_CAPTURE_COUNT = 7;
@@ -2626,9 +2633,35 @@ async function lunaToolsWriteTextToClipboard(text) {
                     REGEXES.NEXT_RANGE_CLOCK.lastIndex = REGEXES.TIME_EXTRACTION_PATTERN.lastIndex + rangeSeparator[0].length;
                     nextRangeClock = REGEXES.NEXT_RANGE_CLOCK.exec(inputText);
                 }
+                // A schedule may repeat the same event in another zone.
+                // Carry the date across adjacent, fully qualified clocks, but
+                // never interpret a numeric divisor or the next line as a clock.
+                let alternative = false;
+                const separator = !rangeSeparator && tzStr && (koreanAmPmStr || minuteStr || ampmStr) &&
+                    CLOCK_ALTERNATIVE_SEPARATOR.exec(rightContext);
+                if (separator) {
+                    REGEXES.NEXT_RANGE_CLOCK.lastIndex = REGEXES.TIME_EXTRACTION_PATTERN.lastIndex + separator[0].length;
+                    const sibling = REGEXES.NEXT_RANGE_CLOCK.exec(inputText);
+                    if (sibling && !/[\r\n\u2028\u2029]/u.test(sibling[0])) {
+                        const [ko, , minutes, , meridiem] = this._clockParts(sibling);
+                        const closed = !separator[0].includes('(') ||
+                            /^[\t\p{Zs}]*\)/u.test(inputText.slice(sibling.index + sibling[0].length));
+                        if (closed && (ko || minutes || meridiem) &&
+                            (separator[0].includes('/') || !sibling.slice(1, -CLOCK_CAPTURE_COUNT).some(Boolean))) {
+                            alternative = true;
+                            nextRangeClock = sibling;
+                        }
+                    }
+                }
                 const sharesZone = !tzStr;
                 if (sharesZone) {
                     if (!nextRangeClock) continue;
+                    // An end date alone cannot establish the starting day.
+                    // Keep the fully dated endpoint instead of assuming today.
+                    if (!dateParts.some(Boolean) && nextRangeClock.slice(1, -CLOCK_CAPTURE_COUNT).some(Boolean)) {
+                        rangeContext = { clock: nextRangeClock };
+                        continue;
+                    }
                     const [endKorean, , endMinute, , endAmPm, endZone] = this._clockParts(nextRangeClock);
                     // One AM/PM marker alone doesn't identify both half-days.
                     if (!(koreanAmPmStr || minuteStr || ampmStr) || !(endKorean || endMinute || endAmPm) ||
@@ -2642,7 +2675,7 @@ async function lunaToolsWriteTextToClipboard(text) {
                 if (nextRangeClock) {
                     // Keep the next clock attached even if this endpoint is
                     // invalid. Its missing date cannot then default to today.
-                    rangeContext = { clock: nextRangeClock };
+                    rangeContext = { clock: nextRangeClock, alternative };
                     // "10 UTC - 12 UTC on July 22" dates the entire range.
                     // Pass the date forward as inherited so midnight rollover
                     // is still resolved against the actual first instant.
@@ -2897,7 +2930,7 @@ async function lunaToolsWriteTextToClipboard(text) {
                     } else {
                         // An end date with no year may cross New Year even
                         // when it explicitly specifies the month and day.
-                        if (hasRangeStart && (monthIndex < anchorMonth ||
+                        if (hasRangeStart && !previousRange.alternative && (monthIndex < anchorMonth ||
                             (monthIndex === anchorMonth && day < anchorDay))) year++;
                         if (!this._isValidDate(year, monthIndex, day)) continue;
                     }
@@ -2908,7 +2941,8 @@ async function lunaToolsWriteTextToClipboard(text) {
                 const resolveOnDate = () => this._resolveWallClock(calendarMs + sourceClockSeconds * 1000,
                     resolvedIanaTimeZone, resolvedTzOffsetString);
                 let instants = resolveOnDate();
-                if (inheritedRangeDate) {
+                // Parallel clock labels have no chronological ordering.
+                if (inheritedRangeDate && !inheritedRangeDate.alternative) {
                     const isAfterRangeStart = ({ instant }) => instant >= inheritedRangeDate.firstInstant;
                     const sameDayInstants = instants.filter(isAfterRangeStart);
                     // Judge overnight rollover using UTC instants. Wall-clock
@@ -3024,8 +3058,8 @@ async function lunaToolsWriteTextToClipboard(text) {
             // (for example, "10 ± CA$2" or "CN¥1 - CN¥2").
             if (/^[\$＄¥￥]$/u.test(token)) {
                 const beforeToken = originalText.slice(0, tokenStart);
-                const qualifiedDollarPrefix = /(?<![\p{L}\p{M}\p{Pc}])(?:(?:CA|AU|SG|MX|CAD|AUD|SGD|HKD|NZD|MXN|BRL|USD|HK|NZ|Mex|U\.?S\.?)[^\S\r\n\u2028\u2029]*|C|A|S|R)$/iu;
-                const qualifiedYenPrefix = /(?<![\p{L}\p{M}\p{Pc}])(?:CN|JP|CNY|JPY)[^\S\r\n\u2028\u2029]*$/iu;
+                const qualifiedDollarPrefix = /(?<![\p{L}\p{M}\p{Pc}])(?:(?:CA|AU|SG|MX|CAD|AUD|SGD|HKD|NZD|MXN|BRL|USD|HK|NZ|Mex|NT|TW|TWD|U\.?S\.?)[^\S\r\n\u2028\u2029]*|C|A|S|R)$/iu;
+                const qualifiedYenPrefix = /(?<![\p{L}\p{M}\p{Pc}])(?:CN|JP|CNY|JPY|RMB|人民[币幣])[^\S\r\n\u2028\u2029]*$/iu;
                 if ((currencyCode === 'USD' && /^[\$＄]$/u.test(token) && qualifiedDollarPrefix.test(beforeToken)) ||
                     (currencyCode === 'JPY' && /^[¥￥]$/u.test(token) && qualifiedYenPrefix.test(beforeToken))) {
                     return false;
@@ -3423,7 +3457,8 @@ async function lunaToolsWriteTextToClipboard(text) {
             // e.g. "¥100 (CNY)" or "$50 (CAD)".
             const match = CURRENCY_QUALIFIER_REGEX.exec(originalText.slice(expressionEnd));
             const code = match?.[1].toUpperCase();
-            return codes.includes(code) ? { code, end: expressionEnd + match[0].length } : null;
+            if (!codes.includes(code)) return null;
+            return { code: code === 'RMB' ? 'CNY' : code, end: expressionEnd + match[0].length };
         },
         _doCurrencyCandidatesOverlap: function(a, b) {
             return a.expressionStart < b.expressionEnd && b.expressionStart < a.expressionEnd;
@@ -3848,27 +3883,29 @@ async function lunaToolsWriteTextToClipboard(text) {
                             const before = unit.category === 'length' || unit.category === 'speed'
                                 ? trimmedText.slice(0, match.index) : '';
                             const period = before.trimEnd().endsWith('당') ? PERIOD_PREFIX.exec(before) : null;
-                            const speedPrefix = unit.category === 'length' ? KOREAN_SPEED_PREFIX.exec(before) : null;
+                            const speedPrefix = KOREAN_SPEED_PREFIX.exec(before);
+                            const speedPeriod = speedPrefix && SPEED_PERIODS[speedPrefix[1]];
                             const speedCode = speedPrefix && KOREAN_SPEED_UNIT_CODES.get(`${speedPrefix[1]}:${unit.names[0]}`);
-                            let unitInfo = speedPrefix
+                            let unitInfo = speedCode
                                 ? Config.UNIT_CONVERSION_CONFIG.speed.find(candidate => candidate.names[0] === speedCode)
                                 : unit;
                             if (!unitInfo) continue;
-                            let originalUnit = speedPrefix ? speedCode : unitStr.trim();
-                            if (period && unit.category === 'speed') {
+                            let originalUnit = speedCode || unitStr.trim();
+                            if (period && !TextExtractor._isValidPeriodPrefix(trimmedText, period)) continue;
+                            const seconds = speedPeriod?.seconds ?? (period ? TextExtractor._getPeriodSeconds(period) : null);
+                            if ((period || speedPeriod) && unit.category === 'speed') {
                                 // Accept a repeated denominator only if the two periods agree.
                                 const unitSeconds = unit.names[0] === 'm/s' ? 1 : 3600;
-                                if (TextExtractor._getPeriodSeconds(period) !== unitSeconds ||
-                                    !TextExtractor._isValidPeriodPrefix(trimmedText, period)) continue;
-                            } else if (period) {
-                                const seconds = TextExtractor._getPeriodSeconds(period);
-                                if (!seconds || !TextExtractor._isValidPeriodPrefix(trimmedText, period)) continue;
+                                if (seconds !== unitSeconds) continue;
+                            } else if (period || (speedPeriod && !speedCode)) {
+                                if (!seconds) continue;
                                 // Convert distance per period to speed without emitting length outputs.
                                 const metres = unit.names[0] === 'mile' ? 1609.344 : unit.to_base_unit_factor;
                                 const toMph = unit.names[0] === 'km';
                                 const factor = (metres / seconds) * 3.6 / (toMph ? 1.609344 : 1);
                                 unitInfo = { category: 'speed', target_unit_code: toMph ? 'mph' : 'km/h', factor };
-                                originalUnit += `/${period.groups.amount || ''}${period.groups.unit}`;
+                                originalUnit += speedPeriod ? `/${speedPeriod.label}` :
+                                    `/${period.groups.amount || ''}${period.groups.unit}`;
                             }
                             const expressionEnd = match.index + match[0].length;
                             details = {
@@ -4154,6 +4191,12 @@ async function lunaToolsWriteTextToClipboard(text) {
         _normalizeCurrencyCode: function(value) {
             return String(value || '').trim().toUpperCase();
         },
+        _parseRateNumber: function(value) {
+            if (typeof value === 'number') return value;
+            if (typeof value !== 'string' ||
+                !/^[+]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(value.trim())) return NaN;
+            return Number(value);
+        },
         _isPositiveFiniteNumber: function(value) {
             return typeof value === 'number' && Number.isFinite(value) && value > 0;
         },
@@ -4168,7 +4211,7 @@ async function lunaToolsWriteTextToClipboard(text) {
 
             const base = ApiService._normalizeCurrencyCode(candidate.base);
             const date = typeof candidate.date === 'string' ? candidate.date.trim() : '';
-            const timestamp = Number(candidate.timestamp);
+            const timestamp = ApiService._parseRateNumber(candidate.timestamp);
             if (
                 base !== Config.EXCHANGE_RATE_BASE_CURRENCY ||
                 !/^\d{4}-\d{2}-\d{2}$/.test(date) ||
@@ -4184,7 +4227,7 @@ async function lunaToolsWriteTextToClipboard(text) {
             const rates = { [Config.EXCHANGE_RATE_BASE_CURRENCY]: 1 };
             for (const [rawCode, rawRate] of Object.entries(candidate.rates)) {
                 const code = ApiService._normalizeCurrencyCode(rawCode);
-                const rate = Number(rawRate);
+                const rate = ApiService._parseRateNumber(rawRate);
                 if (code !== Config.EXCHANGE_RATE_BASE_CURRENCY &&
                     /^[A-Z]{3}$/.test(code) && Number.isFinite(rate) && rate > 0) {
                     rates[code] = rate;
@@ -4213,8 +4256,8 @@ async function lunaToolsWriteTextToClipboard(text) {
         },
         _normalizeCachedResult: function(candidate, sourceType = 'table') {
             if (!candidate || typeof candidate !== 'object') return null;
-            const rate = Number(candidate.rate);
-            const timestamp = Number(candidate.timestamp);
+            const rate = ApiService._parseRateNumber(candidate.rate);
+            const timestamp = ApiService._parseRateNumber(candidate.timestamp);
             const date = typeof candidate.date === 'string' ? candidate.date.trim() : '';
             if (
                 !ApiService._isPositiveFiniteNumber(rate) ||
@@ -4323,7 +4366,7 @@ async function lunaToolsWriteTextToClipboard(text) {
             const cached = ApiService._cacheRateResult(cacheKey, {
                 rate: response.data.rate,
                 date: response.data.date,
-                timestamp: Number(response.data.timestamp) || Date.now()
+                timestamp: response.data.timestamp ?? Date.now()
             }, 'background');
             if (!cached) {
                 throw new Error(UI_STRINGS.ERROR_FETCH_RATE_API_PROCESSING('Invalid exchange-rate values from background.'));
@@ -4481,6 +4524,12 @@ async function lunaToolsWriteTextToClipboard(text) {
             }
 
             const physicalUnitRangesToIgnore = currencyDetails.physicalUnitRangesToIgnore;
+            if (currencyDetails.currencyCode === 'TWD') {
+                return {
+                    contentHtml: '⚠️ 대만 달러(TWD)는 현재 환율표에서 지원하지 않습니다.',
+                    isError: true, physicalUnitRangesToIgnore
+                };
+            }
 
             try {
                 const {

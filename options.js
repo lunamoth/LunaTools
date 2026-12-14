@@ -254,7 +254,7 @@ document.addEventListener('DOMContentLoaded', () => {
         setDataControlsDisabled(false);
     };
 
-    const showStatus = (message, isError = false) => {
+    const showStatus = (message, isError = false, duration = STATUS_VISIBLE_DURATION) => {
         if (!statusDiv) return;
         if (statusHideTimer) clearTimeout(statusHideTimer);
         statusDiv.textContent = message;
@@ -262,7 +262,7 @@ document.addEventListener('DOMContentLoaded', () => {
         statusHideTimer = setTimeout(() => {
             statusDiv.classList.remove('show');
             statusHideTimer = null;
-        }, STATUS_VISIBLE_DURATION);
+        }, duration);
     };
 
     const initializeDynamicHighlight = () => {
@@ -337,6 +337,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
         const normalized = {};
         if (hasOwn(value, 'interval')) {
+            if (typeof value.interval !== 'number' &&
+                !(typeof value.interval === 'string' && /^(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(value.interval.trim()))) {
+                throw new Error('URL 열기 간격은 숫자여야 합니다.');
+            }
             const interval = Number(value.interval);
             if (!Number.isFinite(interval) || interval < 0.1 || interval > MAX_MULTI_URL_INTERVAL_SECONDS) {
                 throw new Error('URL 열기 간격 옵션이 올바르지 않습니다.');
@@ -611,7 +615,11 @@ document.addEventListener('DOMContentLoaded', () => {
         // silently delete or retain unrelated user data.
         if (!hasFormatVersion) return 'legacy-partial';
 
-        const formatVersion = Number(rawBackupData.formatVersion);
+        // The version selects the deletion scope. Never coerce an array,
+        // a boolean or a hexadecimal string into a full snapshot version.
+        const version = rawBackupData.formatVersion;
+        const formatVersion = typeof version === 'string' && /^\d+$/.test(version.trim())
+            ? Number(version) : version;
         if (!Number.isSafeInteger(formatVersion) || formatVersion < 1) {
             throw new Error('유효하지 않은 백업 파일 버전입니다.');
         }
@@ -652,6 +660,17 @@ document.addEventListener('DOMContentLoaded', () => {
 
         const syncKeysToReplace = getRestoreKeyScope(backupEnvelopeMode, syncRaw, SYNC_KEYS);
         const localKeysToReplace = getRestoreKeyScope(backupEnvelopeMode, localRaw, LOCAL_KEYS);
+        if (backupEnvelopeMode === 'full-known-keys') {
+            // Absent keys in a full snapshot are deliberately cleared. A
+            // misspelled or misplaced key must not look like an empty backup.
+            if ([...SYNC_KEYS, ...LOCAL_KEYS].some(key => hasOwn(rawBackupData, key)) ||
+                Object.keys(syncRaw).some(key => !SYNC_KEYS.includes(key)) ||
+                Object.keys(localRaw).some(key => !LOCAL_KEYS.includes(key))) {
+                throw new Error('전체 백업에 알 수 없거나 위치가 잘못된 항목이 있습니다. 기존 데이터는 유지됩니다.');
+            }
+        } else if (!syncKeysToReplace.length && !localKeysToReplace.length) {
+            throw new Error('백업 파일에 복원할 수 있는 설정 또는 데이터가 없습니다.');
+        }
 
         const normalizedSync = {};
         if (hasOwn(syncRaw, STORAGE_KEYS.LOCKED)) {
@@ -949,21 +968,36 @@ document.addEventListener('DOMContentLoaded', () => {
                 local: localData
             };
 
+            // Keep a recovery copy even if a damaged legacy record cannot be
+            // restored. Do not present that copy as a usable full backup.
+            let validationError = null;
+            try {
+                normalizeBackupData(backupData);
+            } catch (error) {
+                validationError = error;
+            }
             const jsonString = JSON.stringify(backupData);
             const blob = new Blob([jsonString], { type: 'application/json' });
+            if (blob.size > MAX_RESTORE_FILE_SIZE) {
+                validationError = new Error('복원 파일 크기 제한(32MiB)을 초과했습니다.');
+            }
             const url = URL.createObjectURL(blob);
             
             const now = new Date();
             const dateString = now.getFullYear().toString().slice(-2) +
                                ('0' + (now.getMonth() + 1)).slice(-2) +
                                ('0' + now.getDate()).slice(-2);
-            const filename = `${dateString}_LunaTools_Backup.json`;
+            const filename = validationError
+                ? `${dateString}_LunaTools_Recovery.json`
+                : `${dateString}_LunaTools_Backup.json`;
 
             try {
                 await downloadAndWaitForCompletion({ url, filename });
-                showStatus('데이터를 성공적으로 백업했습니다.');
-            } catch (downloadError) {
-                throw downloadError;
+                if (validationError) {
+                    showStatus(`자동 복원이 불가능해 원본 보관용 파일만 저장했습니다. ${validationError.message}`, true, 10000);
+                } else {
+                    showStatus('데이터를 성공적으로 백업했습니다.');
+                }
             } finally {
                 URL.revokeObjectURL(url);
             }
@@ -1021,7 +1055,26 @@ document.addEventListener('DOMContentLoaded', () => {
                     };
                 }, { requireLock: true });
 
-                if (!confirm('경고: 현재 LunaTools 설정과 데이터(URL 목록, 세션 포함)가 백업 파일의 내용으로 대체됩니다. 계속하시겠습니까?')) {
+                // Missing keys are reset only for a full snapshot. Show the
+                // actual replacement scope before the user confirms a deletion.
+                const preview = [
+                    '복원 대상인 설정과 데이터는 백업 내용으로 교체됩니다.',
+                    '개수가 같아도 내용은 달라질 수 있습니다.'
+                ];
+                for (const [key, label] of [[STORAGE_KEYS.SESSIONS, '세션'], [STORAGE_KEYS.SAVED_URL_LISTS, 'URL 목록']]) {
+                    if (!backupData.localKeysToReplace.includes(key)) {
+                        preview.push(`${label} 유지`);
+                        continue;
+                    }
+                    const count = value => Array.isArray(value) ? value.length :
+                        isRecord(value) ? Object.keys(value).length : value === undefined ? 0 : null;
+                    const before = count(confirmedSnapshot.local[key]);
+                    const after = count(backupData.local[key]);
+                    const removal = before !== 0 && after === 0 ? ' (전체 삭제)' : '';
+                    preview.push(`${label} ${before === null ? '개수 확인 불가' : before + '개'} → ${after}개${removal}`);
+                }
+                preview.push('', '계속하시겠습니까?');
+                if (!confirm(preview.join('\n'))) {
                     if (restoreFileInput) restoreFileInput.value = ''; // Reset file input
                     return;
                 }

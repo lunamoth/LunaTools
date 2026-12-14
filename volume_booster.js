@@ -43,9 +43,10 @@
                 collect(root);
                 sliceElements++;
             }
-            const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, {
+            let walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, {
                 acceptNode: element => visited.has(element) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT
             });
+            let restarted = false;
             let element;
             while ((element = walker.nextNode())) {
                 if (isCancelled()) return false;
@@ -54,8 +55,10 @@
                 // has already pruned them, or retain them until another removal.
                 if (!root.isConnected) break;
                 if (!element.isConnected) continue;
-                visited.add(element);
-                collect(element);
+                if (!visited.has(element)) {
+                    visited.add(element);
+                    collect(element);
+                }
                 sliceElements++;
                 if (sliceElements >= CONFIG.MAX_SCAN_SLICE_ELEMENTS ||
                     performance.now() - sliceStartedAt >= CONFIG.MAX_SCAN_SLICE_MS) {
@@ -63,6 +66,14 @@
                     // to a new task even when one added subtree is very large.
                     await new Promise(resolve => setTimeout(resolve, 0));
                     if (isCancelled()) return false;
+                    if (!root.isConnected) break;
+                    // A detached TreeWalker cursor loses all later siblings.
+                    // Only then restart once with a live iterator. Revisited
+                    // elements count towards the slice but are never routed twice.
+                    if (!restarted && !root.contains(element)) {
+                        walker = document.createNodeIterator(root, NodeFilter.SHOW_ELEMENT);
+                        restarted = true;
+                    }
                     sliceElements = 0;
                     sliceStartedAt = performance.now();
                 }

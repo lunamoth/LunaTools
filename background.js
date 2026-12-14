@@ -172,6 +172,15 @@ function normalizeOpenTabsRequestUrls(rawUrls) {
   };
 }
 
+// Accept decimal API and legacy storage values without coercing booleans
+// or singleton arrays into seemingly valid exchange rates.
+function parseRateNumber(value) {
+  if (typeof value === 'number') return value;
+  if (typeof value !== 'string' ||
+      !/^[+]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(value.trim())) return NaN;
+  return Number(value);
+}
+
 function isPositiveFiniteNumber(value) {
   return typeof value === 'number' && Number.isFinite(value) && value > 0;
 }
@@ -200,7 +209,7 @@ function normalizeFrankfurterV2RatesResponse(candidate) {
     const base = normalizeCurrencyCode(row.base);
     const quote = normalizeCurrencyCode(row.quote);
     const date = typeof row.date === 'string' ? row.date.trim() : '';
-    const rate = Number(row.rate);
+    const rate = parseRateNumber(row.rate);
 
     if (
       base !== EXCHANGE_RATE_BASE_CURRENCY ||
@@ -368,7 +377,7 @@ function normalizeExchangeRateTable(candidate) {
 
   const base = normalizeCurrencyCode(candidate.base);
   const date = typeof candidate.date === 'string' ? candidate.date.trim() : '';
-  const timestamp = Number(candidate.timestamp);
+  const timestamp = parseRateNumber(candidate.timestamp);
 
   if (base !== EXCHANGE_RATE_BASE_CURRENCY || !isValidExchangeRateDate(date)) {
     return null;
@@ -386,7 +395,7 @@ function normalizeExchangeRateTable(candidate) {
   const rates = { [EXCHANGE_RATE_BASE_CURRENCY]: 1 };
   for (const [rawCode, rawRate] of Object.entries(candidate.rates)) {
     const code = normalizeCurrencyCode(rawCode);
-    const rate = Number(rawRate);
+    const rate = parseRateNumber(rawRate);
     // EUR is the table base, so an imported/corrupt EUR entry cannot
     // override its identity rate and distort every EUR cross-rate.
     if (code !== EXCHANGE_RATE_BASE_CURRENCY && CURRENCY_CODE_REGEX.test(code) && Number.isFinite(rate) && rate > 0) {
@@ -464,8 +473,8 @@ async function getLegacyExchangeRate(from, to) {
   try {
     const stored = await chrome.storage.local.get(key);
     const cached = stored[key];
-    const rate = Number(cached?.rate);
-    const timestamp = Number(cached?.timestamp);
+    const rate = parseRateNumber(cached?.rate);
+    const timestamp = parseRateNumber(cached?.timestamp);
     const date = typeof cached?.date === 'string' ? cached.date.trim() : '';
     if (isPositiveFiniteNumber(rate) && isPositiveFiniteNumber(timestamp) &&
         timestamp <= Date.now() && isValidExchangeRateDate(date)) {

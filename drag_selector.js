@@ -432,8 +432,10 @@
                 if (!this.#isLinkScanTaskUsable(task)) return task.links;
                 const node = queue[index];
                 if (!node) continue;
-                const walker = document.createTreeWalker(node, NodeFilter.SHOW_ELEMENT);
-                let element = node.nodeType === Node.ELEMENT_NODE ? node : walker.nextNode();
+                // A live iterator keeps its place if the last visited element
+                // disappears between slices. It includes an element root.
+                const walker = document.createNodeIterator(node, NodeFilter.SHOW_ELEMENT);
+                let element = walker.nextNode();
                 while (element) {
                     if (task.selectionViewport || !this.#isLinkScanTaskUsable(task)) return task.links;
                     if (++visitedElements > DragSelector.CONFIG.LIMITS.MAX_SCAN_ELEMENTS) {
@@ -481,8 +483,8 @@
             for (let index = 0; index < queue.length; index += 1) {
                 const node = queue[index];
                 if (!node) continue;
-                const walker = document.createTreeWalker(node, NodeFilter.SHOW_ELEMENT);
-                let element = node.nodeType === Node.ELEMENT_NODE ? node : walker.nextNode();
+                const walker = document.createNodeIterator(node, NodeFilter.SHOW_ELEMENT);
+                let element = walker.nextNode();
                 while (element) {
                     if (!this.#isLinkScanTaskUsable(task)) return null;
                     if (element.shadowRoot) queue.push(element.shadowRoot);

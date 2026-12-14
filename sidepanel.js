@@ -551,7 +551,6 @@ document.addEventListener('DOMContentLoaded', function() {
             intervalId: null, isPaused: false, urlsToProcess: [], currentUrlIndex: 0, errorCount: 0,
             isDirty: false, loadedListName: null, originalLoadedListUrls: null,
             currentView: 'input',
-            isTransitioning: false,
             isInitialLoad: true,
             currentRunId: 0,
             // Keep every tab of one run in the browser window that owns this panel.
@@ -1792,6 +1791,7 @@ document.addEventListener('DOMContentLoaded', function() {
             }
         };
 
+        let viewTransitionGeneration = 0;
         const setView = (viewState) => {
             if (!UI.inputWrapper || !UI.runningWrapper) return;
 
@@ -1811,8 +1811,6 @@ document.addEventListener('DOMContentLoaded', function() {
                 return;
             }
 
-            if (state.isTransitioning) return;
-
             const isActuallySwitching = state.currentView !== viewState || state.isInitialLoad;
             state.currentView = viewState;
 
@@ -1822,7 +1820,9 @@ document.addEventListener('DOMContentLoaded', function() {
                 return;
             }
 
-            state.isTransitioning = true;
+            // An immediate stop or restart supersedes an unfinished fade.
+            // Keep the active view in sync with the queue even before paint.
+            const generation = ++viewTransitionGeneration;
             if(UI.sectionCardContainer) UI.sectionCardContainer.dataset.viewState = viewState;
 
             const wrapperToShow = viewState === 'input' ? UI.inputWrapper : UI.runningWrapper;
@@ -1839,7 +1839,6 @@ document.addEventListener('DOMContentLoaded', function() {
                 wrapperToShow.style.transform = 'translateY(0px)';
                 wrapperToShow.style.pointerEvents = 'auto';
 
-                state.isTransitioning = false;
                 state.isInitialLoad = false;
                 scheduleSetCardHeight();
             } else {
@@ -1848,17 +1847,17 @@ document.addEventListener('DOMContentLoaded', function() {
                 wrapperToHide.style.pointerEvents = 'none';
 
                 setTimeout(() => {
+                    if (generation !== viewTransitionGeneration) return;
                     wrapperToHide.style.display = 'none';
 
                     wrapperToShow.style.display = 'flex';
                     requestAnimationFrame(() => {
+                        if (generation !== viewTransitionGeneration) return;
                         wrapperToShow.style.opacity = '1';
                         wrapperToShow.style.transform = 'translateY(0px)';
                         wrapperToShow.style.pointerEvents = 'auto';
                         scheduleSetCardHeight();
                     });
-
-                    state.isTransitioning = false;
                 }, CONFIG.FADE_DURATION);
             }
             updateButtonState();
@@ -3399,13 +3398,49 @@ document.addEventListener('DOMContentLoaded', function() {
             }
         };
 
+        // The confirmation dialog is asynchronous. Hold only the next timer
+        // that actually expires while it is open, including the final step.
+        // A cancelled stop must not resume a user pause or reset the interval.
+        let pendingStop = null;
+        const scheduleRunStep = (runId, step, delay) => {
+            clearTimeout(state.intervalId);
+            state.intervalId = setTimeout(() => {
+                if (runId !== state.currentRunId) return;
+                state.intervalId = null;
+                if (pendingStop?.runId === runId) {
+                    pendingStop.resume = step;
+                    return;
+                }
+                step();
+            }, delay);
+        };
+
+        const requestRunStop = async () => {
+            if (pendingStop || state.currentView !== 'running') return;
+            const request = { runId: state.currentRunId, resume: null };
+            pendingStop = request;
+            let confirmed = false;
+            try {
+                confirmed = await Modal.show({
+                    title: '실행 종료 확인',
+                    body: '다음 URL 열기를 보류했습니다. 현재 작업을 종료하시겠습니까?',
+                    danger: true,
+                    confirmText: '종료'
+                });
+            } finally {
+                pendingStop = null;
+                if (request.runId === state.currentRunId && state.currentView === 'running') {
+                    if (confirmed) await handleStopProcess();
+                    else request.resume?.();
+                }
+            }
+        };
+
         const scheduleRunCompletion = (runId) => {
             if (runId !== state.currentRunId || state.completionRunId === runId) return;
 
             state.completionRunId = runId;
-            clearTimeout(state.intervalId);
-            state.intervalId = setTimeout(() => {
-                state.intervalId = null;
+            scheduleRunStep(runId, () => {
                 if (state.completionRunId === runId) state.completionRunId = null;
                 if (runId === state.currentRunId) handleCompletion();
             }, 400);
@@ -3494,10 +3529,7 @@ document.addEventListener('DOMContentLoaded', function() {
             const intervalSeconds = Number.isFinite(value) && value >= CONFIG.MIN_INTERVAL_SECONDS
                 ? Math.min(value, CONFIG.MAX_INTERVAL_SECONDS)
                 : CONFIG.DEFAULT_OPTIONS.interval;
-            state.intervalId = setTimeout(() => {
-                state.intervalId = null;
-                processNextUrl(runId);
-            }, intervalSeconds * 1000);
+            scheduleRunStep(runId, () => processNextUrl(runId), intervalSeconds * 1000);
         };
 
         const startProcess = async () => {
@@ -3674,10 +3706,11 @@ document.addEventListener('DOMContentLoaded', function() {
             if (!UI.progressBar || !UI.progressStats) return;
 
             const total = state.urlsToProcess.length;
-            const opened = state.currentUrlIndex;
-            const remaining = total - opened;
+            const processed = state.currentUrlIndex;
+            const opened = processed - state.errorCount;
+            const remaining = total - processed;
 
-            UI.progressBar.value = total > 0 ? (opened / total) * 100 : 0;
+            UI.progressBar.value = total > 0 ? (processed / total) * 100 : 0;
 
             let progressMessage;
             const listDisplayName = state.loadedListName ? `'${state.loadedListName}'` : '현재 목록';
@@ -3685,8 +3718,9 @@ document.addEventListener('DOMContentLoaded', function() {
             if (state.isPaused) {
                 progressMessage = `${listDisplayName} | ${CONFIG.TEXT.PAUSED_BY_USER}`;
             } else {
-                const percentage = total > 0 ? Math.floor((opened / total) * 100) : 0;
-                progressMessage = `${listDisplayName} | ⏳ 총 ${total}개 | ${opened}개 열림 | ${remaining}개 남음 | ${percentage}% 진행`;
+                const percentage = total > 0 ? Math.floor((processed / total) * 100) : 0;
+                const failures = state.errorCount ? ` | ${state.errorCount}개 실패` : '';
+                progressMessage = `${listDisplayName} | ⏳ 총 ${total}개 | ${opened}개 열림${failures} | ${remaining}개 남음 | ${percentage}% 진행`;
             }
             UI.progressStats.textContent = progressMessage;
             UI.progressStats.className = '';
@@ -3825,15 +3859,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 });
             }
             if (UI.stopProcessButton) {
-                UI.stopProcessButton.addEventListener('click', async () => {
-                    const confirmed = await Modal.show({
-                        title: '실행 종료 확인',
-                        body: '정말 현재 작업을 종료하시겠습니까?',
-                        danger: true,
-                        confirmText: '종료'
-                    });
-                    if (confirmed) handleStopProcess();
-                });
+                UI.stopProcessButton.addEventListener('click', requestRunStop);
             }
 
             if(UI.urlInput) {
@@ -5750,7 +5776,8 @@ document.addEventListener('DOMContentLoaded', function() {
       };
 
       const handleSaveSession = async (scope, overwriteId = null, expectedSessionSignature = null) => {
-        const requestedName = sessionInput.value.trim();
+        const inputAtStart = sessionInput.value;
+        const requestedName = inputAtStart.trim();
         const snapshot = await getTabsSnapshot(scope);
         if (snapshot.captureFailed) return;
         const tabs = snapshot.tabs;
@@ -5801,7 +5828,7 @@ document.addEventListener('DOMContentLoaded', function() {
         // Preserve the typed name on a failed write and any text entered while
         // the asynchronous snapshot/write was pending.
         if (saved && !overwriteId) {
-          if (sessionInput.value.trim() === requestedName) {
+          if (sessionInput.value === inputAtStart) {
             sessionInput.value = '';
           }
           renderSessions();
@@ -5809,6 +5836,8 @@ document.addEventListener('DOMContentLoaded', function() {
       };
 
       const handleSaveAndCloseAll = async () => {
+        const inputAtStart = sessionInput.value;
+        const requestedName = inputAtStart.trim();
         // Capture the panel window's active tab on invocation. Focus can move
         // to another window while the confirmation or storage write is pending.
         let originalTabId = null;
@@ -5863,7 +5892,6 @@ document.addEventListener('DOMContentLoaded', function() {
             tabInteractionTracker.watchGroup(candidate, getSessionTabGroupId(candidate));
           });
 
-          const requestedName = sessionInput.value.trim();
           try {
             await mutateAndPersistSessions((sessions) => {
               let name = requestedName;
@@ -5879,7 +5907,7 @@ document.addEventListener('DOMContentLoaded', function() {
               // handled. A backup restore must not replace this session while
               // the tabs that depend on it are still being closed.
               afterPersist: async (savedSession) => {
-                if (sessionInput.value.trim() === requestedName) {
+                if (sessionInput.value === inputAtStart) {
                   sessionInput.value = '';
                 }
                 renderSessions();
@@ -6146,6 +6174,7 @@ document.addEventListener('DOMContentLoaded', function() {
       };
       
       const handleRenameSession = async (sessionId) => {
+        const inputAtStart = sessionInput.value;
         const sessionData = findSessionDataOrShowError(sessionId);
         if (!sessionData) return;
         const { session } = sessionData;
@@ -6188,7 +6217,7 @@ document.addEventListener('DOMContentLoaded', function() {
           },
           { errorMessagePrefix: CONSTANTS.MESSAGES.RENAME_FAILED }
         );
-        if (renamed && sessionInput.value.trim()) {
+        if (renamed && sessionInput.value === inputAtStart && inputAtStart.trim()) {
           sessionInput.value = '';
           renderSessions();
         }
