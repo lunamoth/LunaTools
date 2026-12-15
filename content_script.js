@@ -391,6 +391,23 @@ async function lunaToolsWriteTextToClipboard(text) {
   let lastSiteSettingsHref = '';
   let siteSettingsCheckGeneration = 0;
   let siteSettingsRetryNeeded = false;
+  let siteSettingsHasRules = false;
+  let siteSettingsFallbackTimer = null;
+  let siteSettingsNavigationSupported = false;
+  function syncSiteSettingsFallback() {
+    const needed = siteSettingsRetryNeeded || (!siteSettingsNavigationSupported && siteSettingsHasRules);
+    if (needed && siteSettingsFallbackTimer === null) {
+      siteSettingsFallbackTimer = setInterval(recheckSiteSettingsIfNeeded, SITE_SETTINGS_RECHECK_INTERVAL_MS);
+    } else if (!needed && siteSettingsFallbackTimer !== null) {
+      clearInterval(siteSettingsFallbackTimer);
+      siteSettingsFallbackTimer = null;
+    }
+  }
+  function recheckSiteSettingsIfNeeded() {
+    if (window.location.href !== lastSiteSettingsHref || siteSettingsRetryNeeded) {
+      void applySiteSettingsAndCheckIfBlocked();
+    }
+  }
 
   function isCurrentSiteSettingsCheck(checkGeneration, checkedHref) {
     return checkGeneration === siteSettingsCheckGeneration && window.location.href === checkedHref;
@@ -442,9 +459,12 @@ async function lunaToolsWriteTextToClipboard(text) {
       // A storage read can finish after an SPA navigation or a newer settings check.
       // Never apply a result that was calculated for an earlier URL/state.
       if (!isCurrentSiteSettingsCheck(checkGeneration, checkedHref)) {
+        if (checkGeneration === siteSettingsCheckGeneration) recheckSiteSettingsIfNeeded();
         return false;
       }
 
+      siteSettingsHasRules = Boolean((Array.isArray(lockedSites) && lockedSites.length) ||
+        (Array.isArray(blockedSites) && blockedSites.length));
       if (Array.isArray(blockedSites) && blockedSites.some(rule => matchesBlockedSiteRule(currentUrl, rule))) {
         setSiteLockEnabled(false);
         window.location.replace('about:blank');
@@ -462,6 +482,8 @@ async function lunaToolsWriteTextToClipboard(text) {
         // 읽기 오류가 해소되면 같은 페이지에서도 설정이 다시 적용되어야 합니다.
         siteSettingsRetryNeeded = !settingsRead && Boolean(chrome.runtime?.id);
       }
+    } finally {
+      if (checkGeneration === siteSettingsCheckGeneration) syncSiteSettingsFallback();
     }
 
     return false;
@@ -478,19 +500,20 @@ async function lunaToolsWriteTextToClipboard(text) {
       void applySiteSettingsAndCheckIfBlocked();
     };
 
-    const recheckIfNeeded = () => {
-      const currentHref = window.location.href;
-      if (currentHref !== lastSiteSettingsHref || siteSettingsRetryNeeded) {
-        lastSiteSettingsHref = currentHref;
-        recheckSiteSettings();
+    window.addEventListener('pageshow', event => {
+      if (event.persisted) recheckSiteSettings();
+      else recheckSiteSettingsIfNeeded();
+    }, true);
+    window.addEventListener('popstate', recheckSiteSettingsIfNeeded, true);
+    window.addEventListener('hashchange', recheckSiteSettingsIfNeeded, true);
+    document.addEventListener('visibilitychange', recheckSiteSettingsIfNeeded, true);
+    try {
+      if (window.navigation?.currentEntry && 'oncurrententrychange' in window.navigation) {
+        window.navigation.addEventListener('currententrychange', recheckSiteSettingsIfNeeded);
+        siteSettingsNavigationSupported = true;
       }
-    };
-
-    window.addEventListener('pageshow', recheckSiteSettings, true);
-    window.addEventListener('popstate', recheckSiteSettings, true);
-    window.addEventListener('hashchange', recheckSiteSettings, true);
-    document.addEventListener('visibilitychange', recheckIfNeeded, true);
-    setInterval(recheckIfNeeded, SITE_SETTINGS_RECHECK_INTERVAL_MS);
+    } catch (_) {}
+    syncSiteSettingsFallback();
 
     try {
       chrome.storage.onChanged.addListener((changes, areaName) => {
@@ -502,18 +525,16 @@ async function lunaToolsWriteTextToClipboard(text) {
     } catch (_) {
     }
 
-    // The URL may have changed while the document-start storage read was pending,
-    // before the SPA listeners above existed. Revalidate the current URL once now.
-    recheckSiteSettings();
   }
 
+  // Install listeners before the first read to avoid a second unconditional read
+  // and to catch changes while the first asynchronous request is outstanding.
+  initializeSiteSettingsRechecks();
   const isBlocked = await applySiteSettingsAndCheckIfBlocked();
   
   if (isBlocked) {
     return;
   }
-
-  initializeSiteSettingsRechecks();
 
   class MouseGestureHandler {
     static MIN_DRAG_DISTANCE_SQ = 100;
@@ -550,7 +571,6 @@ async function lunaToolsWriteTextToClipboard(text) {
       this.captureOptions = { capture: true };
 
       window.addEventListener('mousedown', this.handleMouseDown, this.captureOptions);
-      window.addEventListener('mousemove', this.handleMouseMove, this.mouseMoveOptions);
       window.addEventListener('mouseup', this.handleMouseUp, this.captureOptions);
       window.addEventListener('contextmenu', this.handleContextMenu, this.captureOptions);
       window.addEventListener('blur', this.handleBlur, this.blurOptions);
@@ -563,6 +583,7 @@ async function lunaToolsWriteTextToClipboard(text) {
     }
 
     _resetPointerState() {
+      window.removeEventListener('mousemove', this.handleMouseMove, this.mouseMoveOptions);
       this.isMouseDown = false;
       this.didMove = false;
       this.isTrustedSequence = false;
@@ -583,6 +604,7 @@ async function lunaToolsWriteTextToClipboard(text) {
           lunaToolsIsProtectedInputEvent(event, { includeControls: true, includeActiveElement: false })) return;
 
       this.isMouseDown = true;
+      window.addEventListener('mousemove', this.handleMouseMove, this.mouseMoveOptions);
       this.isTrustedSequence = true;
       this.startEvent = event;
       this.startX = event.clientX;
@@ -734,14 +756,6 @@ async function lunaToolsWriteTextToClipboard(text) {
         DEBOUNCE_DELAY_MS: 100,
         ALLOWED_PROTOCOLS: new Set(['http:', 'https:'])
       },
-      observer: {
-        TARGET_SELECTORS: ['nav[aria-label="pagination"]', '.pagination', '#pagination'],
-        FALLBACK_TARGET_SELECTORS: ['main', '#main', '#content', 'article', 'body'],
-        DEBOUNCE_DELAY_MS: 100,
-        MAX_OBSERVE_TIME_MS: 30 * 1000,
-        REACTIVATION_INTERVAL_MS: 5 * 60 * 1000,
-        REACTIVATION_THROTTLE_MS: 1000
-      },
       patterns: {
         pageQueryKeys: ['page', 'po', 'p'],
         pagePath: /(?:^|\/)page\/(\d{1,4})(?=[/?#]|$)/i,
@@ -848,7 +862,6 @@ async function lunaToolsWriteTextToClipboard(text) {
     class KB_NAV_UrlPageFinder {
       constructor() {
         this.urlPatternCache = new KB_NAV_LRUCache(KB_NAV_CONFIG.cache.MAX_SIZE, KB_NAV_CONFIG.cache.MAX_AGE_MS);
-        this.cleanupInterval = setInterval(() => this.urlPatternCache.removeExpired(), KB_NAV_CONFIG.cache.MAX_AGE_MS / 2);
       }
       _createPagePatternInfo(url, pattern) {
         const match = pattern.exec(url);
@@ -1034,106 +1047,15 @@ async function lunaToolsWriteTextToClipboard(text) {
       }
       clearCache() { this.urlPatternCache.clear(); }
       destroy() {
-        clearInterval(this.cleanupInterval);
         this.clearCache();
       }
     }
 
     class KB_NAV_DomLinkFinder {
-      constructor() {
-        this.cachedLinks = null;
-        this.observer = null;
-        this.observerTarget = null;
-        this.isObserving = false;
-        this.stopLifecycleTimer = null;
-        this.reactivationInterval = null;
-        this.throttledReactivateObserver = null;
-        this.eventListeners = [];
-        this._debouncedInvalidateCache = KB_NAV_Utils.debounce(() => {
-            this.cachedLinks = null;
-        }, KB_NAV_CONFIG.observer.DEBOUNCE_DELAY_MS);
-        this._initializeObserver();
-      }
-      _initializeObserver() {
-        this._findObserverTarget();
-        this.observer = new MutationObserver((mutations) => {
-          if (!this.isObserving) return;
-          if (mutations.some(mutation => mutation.type === 'attributes')) {
-            this._debouncedInvalidateCache.cancel();
-            this.cachedLinks = null;
-            return;
-          }
-          this._debouncedInvalidateCache();
-        });
-        this.startObserving();
-      }
-      _findObserverTarget() {
-        // A pagination element can be replaced wholesale by an SPA. Observe a
-        // stable document root so removal and replacement both invalidate links.
-        this.observerTarget = document.documentElement || document.body;
-      }
-      startObserving() {
-        if (!this.observerTarget?.isConnected) {
-          this._findObserverTarget();
-        }
-        if (this.observer && this.observerTarget && !this.isObserving) {
-          try {
-            // Mutations may have happened while the lifecycle observer was off.
-            this.cachedLinks = null;
-            this.observer.observe(this.observerTarget, {
-              childList: true,
-              subtree: true,
-              attributes: true,
-              attributeFilter: ['href', 'rel', 'hidden']
-            });
-            this.isObserving = true;
-            if (this.stopLifecycleTimer) clearTimeout(this.stopLifecycleTimer);
-            this._setupObserverDeactivationTimer();
-          } catch (error) {
-            this.isObserving = false;
-          }
-        }
-      }
-      stopObserving() {
-        if (this.observer && this.isObserving) {
-          this._debouncedInvalidateCache.cancel();
-          this.observer.disconnect();
-          this.isObserving = false;
-          if (this.stopLifecycleTimer) clearTimeout(this.stopLifecycleTimer);
-          this.stopLifecycleTimer = null;
-        }
-      }
-      _setupObserverDeactivationTimer() {
-        this.stopLifecycleTimer = setTimeout(() => {
-          this.stopObserving();
-          this._setupReactivationTriggers();
-        }, KB_NAV_CONFIG.observer.MAX_OBSERVE_TIME_MS);
-      }
-      _setupReactivationTriggers() {
-        this._clearReactivationTriggers();
-        const reactivate = () => {
-            if (!this.isObserving) {
-                this.startObserving();
-            }
-        };
-        this.throttledReactivateObserver = KB_NAV_Utils.throttle(reactivate, KB_NAV_CONFIG.observer.REACTIVATION_THROTTLE_MS);
-        const eventsToMonitor = ['scroll', 'click', 'keydown'];
-        eventsToMonitor.forEach(eventType => {
-          const listener = this.throttledReactivateObserver;
-          const options = { passive: true, capture: true };
-          window.addEventListener(eventType, listener, options);
-          this.eventListeners.push({ type: eventType, listener, options });
-        });
-        this.reactivationInterval = setInterval(reactivate, KB_NAV_CONFIG.observer.REACTIVATION_INTERVAL_MS);
-      }
-      _clearReactivationTriggers() {
-        if (this.reactivationInterval) clearInterval(this.reactivationInterval);
-        this.reactivationInterval = null;
-        if (this.throttledReactivateObserver) this.throttledReactivateObserver.cancel();
-        this.throttledReactivateObserver = null;
-        this.eventListeners.forEach(({ type, listener, options }) => window.removeEventListener(type, listener, options));
-        this.eventListeners = [];
-      }
+      // Navigation links are read live only on a qualified arrow-key action.
+      // Both keydown and the delayed commit re-evaluate the DOM, so no observer
+      // or periodic reactivation is needed on ordinary pages.
+      constructor() { this.cachedLinks = null; }
       isElementFocusableInput(element) {
         if (!element || element.nodeType !== Node.ELEMENT_NODE) return false;
         if (element.isContentEditable) return true;
@@ -1157,7 +1079,6 @@ async function lunaToolsWriteTextToClipboard(text) {
         return Boolean(element.matches?.('.CodeMirror, .monaco-editor, .ace_editor'));
       }
       invalidateCache() {
-        this._debouncedInvalidateCache.cancel();
         this.cachedLinks = null;
       }
       findNavigationLinks() {
@@ -1195,8 +1116,6 @@ async function lunaToolsWriteTextToClipboard(text) {
         return this.cachedLinks;
       }
       destroy() {
-        this.stopObserving();
-        this._clearReactivationTriggers();
         this.cachedLinks = null;
       }
     }
@@ -1727,7 +1646,7 @@ async function lunaToolsWriteTextToClipboard(text) {
   new PictureInPictureHandler();
 
 
-  (() => {
+  function initializeTextConverter() {
     'use strict';
 
     const Config = {
@@ -5019,6 +4938,11 @@ async function lunaToolsWriteTextToClipboard(text) {
             const conversionGeneration = ++AppState.conversionGeneration;
             const selection = window.getSelection();
             const selectedText = selection ? selection.toString().trim() : "";
+            AppState.lastSelectionRect = null;
+            if (selection?.rangeCount && !selection.isCollapsed) {
+                const rect = selection.getRangeAt(0).getBoundingClientRect();
+                if (rect.width || rect.height) AppState.lastSelectionRect = rect;
+            }
             if (Utils.isInvalidString(selectedText)) { if (AppState.currentPopupElement && AppState.currentPopupElement.style.display !== 'none') PopupUI.close(); return; }
             if (selectedText.length > Config.MAX_CONVERSION_TEXT_LENGTH) {
                 PopupUI.display([`선택한 텍스트가 너무 깁니다. 변환할 부분만 ${Config.MAX_CONVERSION_TEXT_LENGTH.toLocaleString()}자 이내로 선택해 주세요.`], true, false);
@@ -5036,19 +4960,7 @@ async function lunaToolsWriteTextToClipboard(text) {
             else if (conversionAttempted) { PopupUI.display([{ contentHtml: `<div>${UI_STRINGS.ERROR_NO_VALID_CONVERSION(previewText)}</div>` }], true, false); }
             else { PopupUI.display([{ contentHtml: `<div>${UI_STRINGS.ERROR_CANNOT_FIND_CONVERTIBLE(previewText)}</div>` }], true, false); }
         },
-        updateMousePositionAndSelectionRect: function(event) {
-            AppState.lastMouseX = event.clientX; AppState.lastMouseY = event.clientY;
-            const selection = window.getSelection();
-            if (selection && selection.toString().trim() !== "" && selection.rangeCount > 0) { const rect = selection.getRangeAt(0).getBoundingClientRect(); if (rect.width > 0 || rect.height > 0) AppState.lastSelectionRect = rect; }
-        },
-        handleSelectionChange: function() {
-            const selection = window.getSelection();
-            if (selection && selection.rangeCount > 0 && selection.toString().trim() !== "") { const rect = selection.getRangeAt(0).getBoundingClientRect(); if (rect.width > 0 || rect.height > 0) AppState.lastSelectionRect = rect; }
-        },
         initEventListeners: function() {
-            document.addEventListener('mouseup', EventHandlers.updateMousePositionAndSelectionRect);
-            document.addEventListener('contextmenu', (e) => EventHandlers.updateMousePositionAndSelectionRect(e), true);
-            document.addEventListener('selectionchange', Utils.debounce(EventHandlers.handleSelectionChange, 250));
             document.addEventListener('keydown', function(event) {
                 if (!event.isTrusted) return;
                 const isConvertShortcut = event.altKey && !event.ctrlKey && !event.shiftKey && !event.metaKey &&
@@ -5072,7 +4984,14 @@ async function lunaToolsWriteTextToClipboard(text) {
                 if (event.target instanceof Node && popup.contains(event.target)) return;
                 PopupUI.close();
             }, true);
-            window.addEventListener('resize', Utils.debounce(() => { if (AppState.currentPopupElement && AppState.currentPopupElement.style.display !== 'none' && AppState.currentPopupElement.classList.contains(UI_STRINGS.POPUP_VISIBLE_CLASS)) { const { top, left } = PopupUI.calculatePosition(AppState.currentPopupElement); AppState.currentPopupElement.style.top = `${top}px`; AppState.currentPopupElement.style.left = `${left}px`; } }, 250));
+            const isPopupVisible = () => AppState.currentPopupElement && AppState.currentPopupElement.style.display !== 'none' && AppState.currentPopupElement.classList.contains(UI_STRINGS.POPUP_VISIBLE_CLASS);
+            const resizePopup = Utils.debounce(() => {
+                if (!isPopupVisible()) return;
+                const { top, left } = PopupUI.calculatePosition(AppState.currentPopupElement);
+                AppState.currentPopupElement.style.top = `${top}px`;
+                AppState.currentPopupElement.style.left = `${left}px`;
+            }, 250);
+            window.addEventListener('resize', () => { if (isPopupVisible()) resizePopup(); }, { passive: true });
         }
     };
 
@@ -5082,13 +5001,24 @@ async function lunaToolsWriteTextToClipboard(text) {
         EventHandlers.initEventListeners();
     }
 
-    if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', textConverterMain);
-    } else {
-        textConverterMain();
-    }
+    textConverterMain();
+    return EventHandlers;
+  }
 
-  })();
+  // The large conversion dictionaries/regexes and styles are allocated only
+  // in the frame where the first genuine conversion shortcut is used.
+  function startTextConverter(event) {
+    if (!event.isTrusted || event.repeat || event.defaultPrevented || event.isComposing ||
+        !event.altKey || event.ctrlKey || event.shiftKey || event.metaKey ||
+        !(event.code === 'KeyZ' || event.key === 'z' || event.key === 'Z') ||
+        lunaToolsIsProtectedInputEvent(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const handlers = initializeTextConverter();
+    document.removeEventListener('keydown', startTextConverter);
+    void handlers.handleUnifiedConvertAction();
+  }
+  document.addEventListener('keydown', startTextConverter);
 
   (() => {
     'use strict';

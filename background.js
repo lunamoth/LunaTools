@@ -48,6 +48,7 @@ let lastExchangeRateRefreshFailure;
 let unsavedExchangeRateTable = null;
 let tabCountBadgeUpdatePromise = null;
 let tabCountBadgeUpdateRequested = false;
+let lastBadgeCount = null;
 let tabMuteCommandQueue = Promise.resolve();
 let tabLayoutCommandQueue = Promise.resolve();
 
@@ -656,16 +657,11 @@ async function getExchangeRateForResponse(fromCurrency, toCurrency, { forceRefre
   };
 }
 
-function warmExchangeRateCache() {
-  void refreshExchangeRateTableIfNeeded().catch((error) => {
-    console.warn('LunaTools: 환율표 선행 갱신 실패', error);
-  });
-}
-
 async function performTabCountBadgeUpdate() {
   try {
     const allTabs = await chrome.tabs.query({});
     const tabCount = allTabs.length;
+    if (tabCount === lastBadgeCount) return;
     const isAlertState = tabCount >= BADGE_ALERT_THRESHOLD;
 
     await chrome.action.setBadgeText({ text: String(tabCount) });
@@ -674,7 +670,9 @@ async function performTabCountBadgeUpdate() {
     if (typeof chrome.action.setBadgeTextColor === 'function') {
       await chrome.action.setBadgeTextColor({ color: isAlertState ? '#FFFFFF' : '#000000' });
     }
+    lastBadgeCount = tabCount;
   } catch (error) {
+    lastBadgeCount = null;
     console.error("LunaTools: 탭 개수 배지 업데이트 중 오류 발생.", error);
     try {
       await chrome.action.setBadgeText({ text: '' });
@@ -693,6 +691,7 @@ function updateTabCountBadge() {
         // Coalesce every tab event received while the current query/write is
         // pending into one trailing refresh. This also guarantees that an
         // older asynchronous result can never overwrite the newest count.
+        await new Promise(resolve => setTimeout(resolve, 100));
         tabCountBadgeUpdateRequested = false;
         await performTabCountBadgeUpdate();
       } while (tabCountBadgeUpdateRequested);
@@ -743,7 +742,6 @@ chrome.runtime.onInstalled.addListener(() => {
   ensureMergeTabsContextMenu();
   configureSidePanelBehavior();
   void updateTabCountBadge();
-  warmExchangeRateCache();
 });
 
 if (chrome.runtime.onStartup) {
@@ -751,7 +749,6 @@ if (chrome.runtime.onStartup) {
     ensureMergeTabsContextMenu();
     configureSidePanelBehavior();
     void updateTabCountBadge();
-    warmExchangeRateCache();
   });
 }
 
@@ -1263,6 +1260,11 @@ class TabManager {
 
   async _findAndHandleDuplicates(currentTab, parsedUrl, currentBecameDuplicate = false) {
     const lockKey = `${currentTab.windowId}\u0000${parsedUrl.href}`;
+    // Unique URLs need no serial duplicate operation; pending operations still
+    // use the original path, and candidates are revalidated inside the queue.
+    if (!this.duplicateOperationQueues.has(lockKey) &&
+        !(this.reverseUrlLookup.get(parsedUrl.href) || []).some(entry =>
+            entry.windowId === currentTab.windowId && entry.tabId !== currentTab.id)) return;
 
     return this._runDuplicateOperationSerially(lockKey, async () => {
       const candidateTabIds = new Set([currentTab.id]);

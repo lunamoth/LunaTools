@@ -138,7 +138,6 @@
         #boundHandleMouseOver = this.#handleMouseOver.bind(this);
 
         constructor() {
-            this.#injectStyles();
             this.#addEventListeners();
         }
 
@@ -155,19 +154,7 @@
             // mouseup이 유실되어 남은 드래그 상태를 페이지의 새 포커스
             // 기본 동작보다 먼저 해제하되, 이벤트 자체는 절대 차단하지 않습니다.
             document.addEventListener('pointerdown', this.#boundHandlePointerDown, { capture: true, passive: true });
-            // compatibility mousemove가 특정 포인터 캡처/브라우저 오류 경로에서
-            // 유실되어도 PointerEvent의 buttons 상태로 확장 상태만 복구합니다.
-            // passive이므로 사이트의 포인터 동작에는 개입하지 않습니다.
-            document.addEventListener('pointermove', this.#boundHandlePointerMove, { capture: true, passive: true });
-            // 포인터가 현재 문서나 iframe 경계를 벗어난 뒤 그 밖에서 버튼이
-            // 해제되면 mouseup/pointerup이 돌아오지 않을 수 있습니다. 경계 이탈은
-            // passive하게 감시해 자동 스크롤을 즉시 멈추고 짧은 유예 뒤 상태를 회수합니다.
-            document.addEventListener('mouseout', this.#boundHandleMouseOut, { capture: true, passive: true });
-            document.addEventListener('mouseover', this.#boundHandleMouseOver, { capture: true, passive: true });
             document.addEventListener('mousedown', this.#boundHandleMouseDown, this.#listenerOptions);
-            document.addEventListener('mousemove', this.#boundHandleMouseMove, this.#listenerOptions);
-            window.addEventListener('mouseup', this.#boundHandleMouseUp, this.#listenerOptions);
-            window.addEventListener('pointerup', this.#boundHandlePointerUp, { capture: true, passive: true });
             document.addEventListener('keydown', this.#boundHandleKeyDown, this.#listenerOptions);
             document.addEventListener('keyup', this.#boundHandleKeyUp, this.#listenerOptions);
             window.addEventListener('blur', this.#boundHandleFocusChange);
@@ -191,10 +178,38 @@
             window.addEventListener('lostpointercapture', this.#boundHandlePointerCapture, { capture: true, passive: true });
             window.addEventListener('dragstart', this.#boundHandleInteractionAbort, true);
             window.addEventListener('dragend', this.#boundHandleInteractionAbort, true);
+            document.addEventListener('visibilitychange', this.#boundHandleVisibilityChange, true);
+        }
+
+        #attachGestureListeners() {
+            document.addEventListener('pointermove', this.#boundHandlePointerMove, { capture: true, passive: true });
+            document.addEventListener('mouseout', this.#boundHandleMouseOut, { capture: true, passive: true });
+            document.addEventListener('mouseover', this.#boundHandleMouseOver, { capture: true, passive: true });
+            document.addEventListener('mousemove', this.#boundHandleMouseMove, this.#listenerOptions);
+            window.addEventListener('mouseup', this.#boundHandleMouseUp, this.#listenerOptions);
+            window.addEventListener('pointerup', this.#boundHandlePointerUp, { capture: true, passive: true });
+            this.#attachViewportListeners();
+        }
+
+        #attachViewportListeners() {
             window.addEventListener('wheel', this.#boundHandleWheel, { capture: true, passive: true });
             window.addEventListener('scroll', this.#boundHandleViewportChange, { capture: true, passive: true });
             window.addEventListener('resize', this.#boundHandleViewportChange, { passive: true });
-            document.addEventListener('visibilitychange', this.#boundHandleVisibilityChange, true);
+        }
+
+        #detachGestureListeners() {
+            document.removeEventListener('pointermove', this.#boundHandlePointerMove, true);
+            document.removeEventListener('mouseout', this.#boundHandleMouseOut, true);
+            document.removeEventListener('mouseover', this.#boundHandleMouseOver, true);
+            document.removeEventListener('mousemove', this.#boundHandleMouseMove, this.#listenerOptions);
+            window.removeEventListener('mouseup', this.#boundHandleMouseUp, this.#listenerOptions);
+            window.removeEventListener('pointerup', this.#boundHandlePointerUp, true);
+        }
+
+        #detachViewportListeners() {
+            window.removeEventListener('wheel', this.#boundHandleWheel, true);
+            window.removeEventListener('scroll', this.#boundHandleViewportChange, true);
+            window.removeEventListener('resize', this.#boundHandleViewportChange);
         }
 
         #removeEventListeners() {
@@ -533,11 +548,15 @@
             } catch (_) {
             } finally {
                 task.cancelled = true;
-                if (this.#pendingActionTask === task) this.#pendingActionTask = null;
+                if (this.#pendingActionTask === task) {
+                    this.#pendingActionTask = null;
+                    if (!this.#isTrustedSequence) this.#detachViewportListeners();
+                }
             }
         }
 
         #createVisualElements() {
+            this.#injectStyles();
             const C = DragSelector.CONFIG;
             const config = C.MODIFIERS[this.#modifier];
             this.#selectionBox = document.createElement('div');
@@ -869,6 +888,8 @@
             // must remain reachable by Escape, new input, lifecycle cleanup and
             // destroy(). Otherwise the released selection can execute later.
             this.#pendingActionTask = preservedLinkScanTask;
+            this.#detachGestureListeners();
+            if (!preservedLinkScanTask) this.#detachViewportListeners();
             if (activeLinkScanTask && activeLinkScanTask !== preservedLinkScanTask) {
                 activeLinkScanTask.cancelled = true;
             }
@@ -1012,6 +1033,7 @@
             this.#abortDelayedOpen();
             this.#modifier = modifier;
             this.#isTrustedSequence = true;
+            this.#attachGestureListeners();
             this.#dragBody = document.body;
             // 문서 캡처 이후 사이트의 mousedown 핸들러가 preventDefault()한
             // 경우도 다음 이동에서 확인할 수 있도록 시작 이벤트를 보관합니다.

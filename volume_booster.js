@@ -102,6 +102,10 @@
             this.#visibleClass = uiConfig.VISIBLE_CLASS;
         }
 
+        ensureCreated() {
+            if (!this.#indicatorElement) this.create();
+        }
+
         create() {
             const uiHost = document.body || document.documentElement;
             if (!uiHost) return;
@@ -130,6 +134,11 @@
                 this.#toggleCallback();
             });
             this.update(false, 1);
+        }
+
+        needsHostRestoration() {
+            return Boolean(this.#indicatorElement && (!this.#indicatorElement.isConnected ||
+                !document.getElementById(`${this.#indicatorId}-styles`)));
         }
 
         restoreAfterHostReplacement() {
@@ -339,9 +348,9 @@
         }
 
         handleAddedNodes(nodeList) {
-            if (!nodeList?.length) return;
+            if (!nodeList?.length || !this.#hasSetupMedia || !this.#audioContext ||
+                (!this.#pendingDetachedMediaRefs.size && !this.#disconnectedMediaRefs.size)) return;
             this.#pruneDeadMediaRefs();
-            if (!this.#hasSetupMedia || !this.#audioContext) return;
 
             // Reinsertions only need attention for media already tracked by this
             // processor. Walking every descendant of every added DOM subtree here
@@ -826,7 +835,6 @@
         }
 
         init() {
-            this.#uiController.create();
             window.addEventListener('keydown', this.#handleKeyDown.bind(this));
         }
 
@@ -870,6 +878,7 @@
                     if (!applied) continue;
                     this.#isActivated = targetActivation;
                     if (!this.#isActivated) this.#clearPendingNodeScan();
+                    if (this.#isActivated) this.#uiController.ensureCreated();
                     this.#uiController.update(this.#isActivated, multiplier);
                     if (this.#isActivated && (this.#pendingAddedNodes.size || this.#needsFullDocumentScan)) {
                         this.#schedulePendingNodeScan();
@@ -927,7 +936,7 @@
                 // OFF 상태에서는 새 DOM의 ShadowRoot/하위 요소를 매번 전수
                 // 순회하지 않습니다. 기존에 처리했던 미디어 재삽입만 추적하고,
                 // 다음 ON 전환 때 문서의 접근 가능한 ShadowRoot를 한 번 재동기화합니다.
-                if (this.#isActivated && (removedNodes.length > 0 || addedNodes.length > 0) &&
+                if (this.#isActivated && removedNodes.length > 0 && this.#uiController.needsHostRestoration() &&
                     this.#indicatorRestoreFrame === null) {
                     // Coalesce restoration once per frame, not in a mutation
                     // microtask loop if a page also keeps resetting its DOM.
