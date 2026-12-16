@@ -4229,7 +4229,8 @@ document.addEventListener('DOMContentLoaded', function() {
         },
       };
 
-      const formatDate = (timestamp) => {
+      const createSessionDateFormatter = () => new Intl.DateTimeFormat('ko-KR', { year: 'numeric', month: '2-digit', day: '2-digit' });
+      const formatDate = (timestamp, formatter = null) => {
         const numericTimestamp = Number(timestamp);
         if (!Number.isFinite(numericTimestamp) || numericTimestamp <= 0) {
           return '날짜 없음';
@@ -4238,7 +4239,7 @@ document.addEventListener('DOMContentLoaded', function() {
         if (Number.isNaN(d.getTime())) {
           return '날짜 없음';
         }
-        const datePart = new Intl.DateTimeFormat('ko-KR', { year: 'numeric', month: '2-digit', day: '2-digit' }).format(d);
+        const datePart = (formatter || createSessionDateFormatter()).format(d);
         let hours = d.getHours();
         const minutes = String(d.getMinutes()).padStart(2, '0');
         const ampm = hours >= 12 ? '오후' : '오전';
@@ -4916,17 +4917,22 @@ document.addEventListener('DOMContentLoaded', function() {
         if (matchCount > CONSTANTS.UI.SESSION_RENDER_LIMIT) {
           fragment.appendChild(createSessionRenderLimitNotice(matchCount));
         }
-        sessionsToRender.forEach(session => fragment.appendChild(createSessionListItem(session)));
+        const dateFormatter = createSessionDateFormatter();
+        sessionsToRender.forEach(session => fragment.appendChild(createSessionListItem(session, dateFormatter)));
         sessionListEl.replaceChildren(fragment);
       };
       
-      const createSessionListItem = (session) => {
+      const createSessionListItem = (session, dateFormatter) => {
         const item = sessionItemTemplate.content.cloneNode(true).firstElementChild;
         item.dataset.sessionId = session.id;
         if (session.isPinned) item.classList.add('pinned');
-        const groupCount = new Set(session.tabs.map(t => t.groupId).filter(id => Number.isInteger(id) && id >= 0)).size;
+        const groupIds = new Set();
+        for (const tab of session.tabs) {
+          if (Number.isInteger(tab.groupId) && tab.groupId >= 0) groupIds.add(tab.groupId);
+        }
+        const groupCount = groupIds.size;
         const sessionIdNum = getSessionTimestamp(session);
-        const dateMeta = formatDate(sessionIdNum);
+        const dateMeta = formatDate(sessionIdNum, dateFormatter);
         const countMeta = `탭: ${session.tabs.length}${groupCount > 0 ? `, 그룹: ${groupCount}` : ''}`;
         const sessionNameEl = item.querySelector('.session-name');
         sessionNameEl.textContent = session.name;

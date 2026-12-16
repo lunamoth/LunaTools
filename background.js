@@ -665,10 +665,12 @@ async function performTabCountBadgeUpdate() {
     const isAlertState = tabCount >= BADGE_ALERT_THRESHOLD;
 
     await chrome.action.setBadgeText({ text: String(tabCount) });
-    await chrome.action.setBadgeBackgroundColor({ color: isAlertState ? '#EB4D3D' : '#FFCB00' });
-
-    if (typeof chrome.action.setBadgeTextColor === 'function') {
-      await chrome.action.setBadgeTextColor({ color: isAlertState ? '#FFFFFF' : '#000000' });
+    // The badge palette changes only when crossing the alert threshold.
+    if (lastBadgeCount === null || (lastBadgeCount >= BADGE_ALERT_THRESHOLD) !== isAlertState) {
+      await chrome.action.setBadgeBackgroundColor({ color: isAlertState ? '#EB4D3D' : '#FFCB00' });
+      if (typeof chrome.action.setBadgeTextColor === 'function') {
+        await chrome.action.setBadgeTextColor({ color: isAlertState ? '#FFFFFF' : '#000000' });
+      }
     }
     lastBadgeCount = tabCount;
   } catch (error) {
@@ -980,7 +982,7 @@ class TabManager {
     }
 
     // Defensive cleanup for rare navigation/replacement races where the caller no longer knows the cached URL.
-    for (const urlKey of Array.from(this.reverseUrlLookup.keys())) {
+    for (const urlKey of this.reverseUrlLookup.keys()) {
       this._removeTabIdFromReverseLookup(tabId, urlKey);
     }
   }
@@ -989,6 +991,8 @@ class TabManager {
     const entries = this.reverseUrlLookup.get(urlKey);
     if (!entries) return;
 
+    // Avoid replacing buckets that do not contain this tab during defensive cleanup.
+    if (!entries.some(entry => entry.tabId === tabId)) return;
     const filteredEntries = entries.filter(entry => entry.tabId !== tabId);
     if (filteredEntries.length === 0) {
       this.reverseUrlLookup.delete(urlKey);

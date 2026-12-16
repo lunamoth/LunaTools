@@ -30,8 +30,8 @@
         let sliceStartedAt = performance.now();
         let sliceElements = 0;
         const collect = element => {
-            visit(element);
             const shadowRoot = lunaToolsGetAccessibleShadowRoot(element);
+            visit(element, shadowRoot);
             if (shadowRoot) roots.push(shadowRoot);
         };
         for (let index = 0; index < roots.length; index += 1) {
@@ -347,8 +347,8 @@
             await this.#processMediaInNodes(nodeList, context, isCancelled);
         }
 
-        handleAddedNodes(nodeList) {
-            if (!nodeList?.length || !this.#hasSetupMedia || !this.#audioContext ||
+        handleAddedNodes() {
+            if (!this.#hasSetupMedia || !this.#audioContext ||
                 (!this.#pendingDetachedMediaRefs.size && !this.#disconnectedMediaRefs.size)) return;
             this.#pruneDeadMediaRefs();
 
@@ -505,10 +505,9 @@
             if (mediaElement.paused || mediaElement.ended) cleanup();
         }
 
-        cleanupRemovedNodes(nodeList) {
-            if (!nodeList?.length) return;
-            this.#pruneDeadMediaRefs();
+        cleanupRemovedNodes() {
             if (!this.#hasSetupMedia) return;
+            this.#pruneDeadMediaRefs();
 
             // DOM removal can include hundreds of thousands of unrelated nodes,
             // even while OFF. Only our already-routed media need cleanup.
@@ -706,7 +705,7 @@
             // Assigning srcObject does not create a DOM/attribute mutation.
             // Reuse the existing debounced path when metadata confirms that a
             // dynamically attached MediaStream is ready, without adding polling.
-            this.#audioProcessor.handleAddedNodes([mediaElement]);
+            this.#audioProcessor.handleAddedNodes();
             this.#queueAddedNodes([mediaElement]);
         }
 
@@ -777,8 +776,7 @@
         }
 
         async #observeAccessibleShadowRoots(rootNodes) {
-            return visitElementsOnce(rootNodes, element => {
-                const shadowRoot = lunaToolsGetAccessibleShadowRoot(element);
+            return visitElementsOnce(rootNodes, (_element, shadowRoot) => {
                 if (shadowRoot) this.#observeMutationRoot(shadowRoot);
             }, () => !this.#requestedActivation);
         }
@@ -920,23 +918,30 @@
 
             this.#domObserver = new MutationObserver((mutationsList) => {
                 const addedNodes = [];
-                const removedNodes = [];
+                let hasRemovedNodes = false;
+                let hasAddedNodes = false;
                 for (const mutation of mutationsList) {
                     if (mutation.type === 'attributes') {
                         if (this.#shouldQueueAttributeTarget(mutation.target)) {
-                            addedNodes.push(mutation.target);
+                            hasAddedNodes = true;
+                            if (this.#requestedActivation) addedNodes.push(mutation.target);
                         }
                     } else {
                         // 대량의 노드를 인자로 펼칠 때 엔진의 인자 개수 제한을 넘지 않게 합니다.
-                        for (const node of mutation.addedNodes) addedNodes.push(node);
-                        for (const node of mutation.removedNodes) removedNodes.push(node);
+                        if (mutation.addedNodes.length) {
+                            hasAddedNodes = true;
+                            if (this.#requestedActivation) {
+                                for (const node of mutation.addedNodes) addedNodes.push(node);
+                            }
+                        }
+                        if (mutation.removedNodes.length) hasRemovedNodes = true;
                     }
                 }
 
                 // OFF 상태에서는 새 DOM의 ShadowRoot/하위 요소를 매번 전수
                 // 순회하지 않습니다. 기존에 처리했던 미디어 재삽입만 추적하고,
                 // 다음 ON 전환 때 문서의 접근 가능한 ShadowRoot를 한 번 재동기화합니다.
-                if (this.#isActivated && removedNodes.length > 0 && this.#uiController.needsHostRestoration() &&
+                if (this.#isActivated && hasRemovedNodes && this.#uiController.needsHostRestoration() &&
                     this.#indicatorRestoreFrame === null) {
                     // Coalesce restoration once per frame, not in a mutation
                     // microtask loop if a page also keeps resetting its DOM.
@@ -945,12 +950,12 @@
                         if (this.#isActivated) this.#uiController.restoreAfterHostReplacement();
                     });
                 }
-                if (removedNodes.length > 0) {
-                    this.#audioProcessor.cleanupRemovedNodes(removedNodes);
+                if (hasRemovedNodes) {
+                    this.#audioProcessor.cleanupRemovedNodes();
                     this.#pruneDetachedMutationRoots();
                 }
-                if (addedNodes.length > 0) {
-                    this.#audioProcessor.handleAddedNodes(addedNodes);
+                if (hasAddedNodes) {
+                    this.#audioProcessor.handleAddedNodes();
                     if (this.#requestedActivation) {
                         this.#queueAddedNodes(addedNodes);
                     }

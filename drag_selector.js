@@ -684,10 +684,16 @@
             const selectionRect = this.#getSelectionRect();
             const currentLinksInRect = this.#getLinksInRect(selectionRect);
             
-            const toRemove = new Set([...this.#highlightedLinks].filter(x => !currentLinksInRect.has(x)));
-            const toAdd = new Set([...currentLinksInRect].filter(x => !this.#highlightedLinks.has(x)));
+            const toRemove = [];
+            const toAdd = [];
+            for (const link of this.#highlightedLinks) {
+                if (!currentLinksInRect.has(link)) toRemove.push(link);
+            }
+            for (const link of currentLinksInRect) {
+                if (!this.#highlightedLinks.has(link)) toAdd.push(link);
+            }
 
-            if (toRemove.size > 0 || toAdd.size > 0) {
+            if (toRemove.length > 0 || toAdd.length > 0) {
                 this.#applyHighlightChanges(toAdd, toRemove);
                 if (this.#isDragging) this.#updateIndicatorText();
             }
