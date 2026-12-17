@@ -4781,7 +4781,8 @@ document.addEventListener('DOMContentLoaded', function() {
       };
       const getSessionTimestamp = (session) => {
         const id = session?.id;
-        const rawTimestamp = typeof id === 'string' ? id.split('-')[0] : id;
+        const separator = typeof id === 'string' ? id.indexOf('-') : -1;
+        const rawTimestamp = separator >= 0 ? id.slice(0, separator) : id;
         const timestamp = Number(rawTimestamp);
         return Number.isFinite(timestamp) && timestamp > 0 ? timestamp : 0;
       };
@@ -5284,6 +5285,9 @@ document.addEventListener('DOMContentLoaded', function() {
 
         const createdWindowIds = [];
         const createdRestoreTabs = [];
+        // Original IDs are immutable; keep a separate index from the live-ID
+        // ownership map, which changes when Chrome replaces a tab.
+        const createdRestoreTabsByOriginalId = new Map();
         const tabInteractionTracker = createTabInteractionTracker();
         // Track only tabs that this restore actually created. Chrome can replace
         // a tab ID (for example after prerender activation). Rollback must then
@@ -5308,7 +5312,7 @@ document.addEventListener('DOMContentLoaded', function() {
         const handleRestoreTabReplaced = (addedTabId, removedTabId) => {
           const ownedRestoreTab = restoreOwnedTabsById.get(removedTabId);
           const isTrackedTab = Boolean(ownedRestoreTab) ||
-            createdRestoreTabs.some(tab => tab.tabId === removedTabId) ||
+            createdRestoreTabsByOriginalId.has(removedTabId) ||
             [...tabReplacements.values()].some(replacement => replacement.tabId === removedTabId);
           if (isTrackedTab && Number.isInteger(addedTabId) && Number.isInteger(removedTabId) && addedTabId !== removedTabId) {
             tabReplacements.set(removedTabId, { tabId: addedTabId });
@@ -5386,6 +5390,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 : null
             };
             createdRestoreTabs.push(firstRestoreTab);
+            createdRestoreTabsByOriginalId.set(firstRestoreTab.tabId, firstRestoreTab);
             windowRestoreTabs.push(firstRestoreTab);
             restoreOwnedTabsById.set(createdFirstTab.id, firstRestoreTab);
             tabInteractionTracker.watch(createdFirstTab);
@@ -5421,6 +5426,7 @@ document.addEventListener('DOMContentLoaded', function() {
                   : null
               };
               createdRestoreTabs.push(createdRestoreTab);
+              createdRestoreTabsByOriginalId.set(createdRestoreTab.tabId, createdRestoreTab);
               windowRestoreTabs.push(createdRestoreTab);
               restoreOwnedTabsById.set(createdTab.id, createdRestoreTab);
               tabInteractionTracker.watch(createdTab);
@@ -5431,12 +5437,12 @@ document.addEventListener('DOMContentLoaded', function() {
               createdWindowId,
               (tabId, groupId) => {
                 const restoreTab = restoreOwnedTabsById.get(tabId) ||
-                  createdRestoreTabs.find(item => item.tabId === tabId);
+                  createdRestoreTabsByOriginalId.get(tabId);
                 if (restoreTab) restoreTab.expectedGroupId = groupId;
               },
               (tabId, groupId, expectedGroupSignature) => {
                 const restoreTab = restoreOwnedTabsById.get(tabId) ||
-                  createdRestoreTabs.find(item => item.tabId === tabId);
+                  createdRestoreTabsByOriginalId.get(tabId);
                 if (restoreTab) {
                   restoreTab.expectedGroupId = groupId;
                   restoreTab.expectedGroupSignature = expectedGroupSignature;
@@ -5445,7 +5451,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 }
               },
               async (originalIds, groupId) => {
-                const members = originalIds.map(id => windowRestoreTabs.find(item => item.tabId === id));
+                const members = originalIds.map(id => createdRestoreTabsByOriginalId.get(id));
                 for (let attempt = 0; attempt < CONSTANTS.LIMITS.MAX_RESTORE_TABS; attempt++) {
                   const ids = members.map(item => item.currentTabId);
                   const [tabs, group] = await Promise.all([

@@ -948,17 +948,17 @@ class TabManager {
     const urlKey = parsedUrl.href;
     let entries = this.reverseUrlLookup.get(urlKey);
     if (!entries) {
-      entries = [];
+      entries = new Map();
       this.reverseUrlLookup.set(urlKey, entries);
     }
 
-    const existingEntry = entries.find(entry => entry.tabId === tabId);
+    const existingEntry = entries.get(tabId);
     if (existingEntry) {
       if (existingEntry.windowId !== windowId) {
         existingEntry.windowId = windowId;
       }
     } else {
-      entries.push({ tabId, windowId });
+      entries.set(tabId, { tabId, windowId });
     }
   }
 
@@ -991,13 +991,10 @@ class TabManager {
     const entries = this.reverseUrlLookup.get(urlKey);
     if (!entries) return;
 
-    // Avoid replacing buckets that do not contain this tab during defensive cleanup.
-    if (!entries.some(entry => entry.tabId === tabId)) return;
-    const filteredEntries = entries.filter(entry => entry.tabId !== tabId);
-    if (filteredEntries.length === 0) {
+    // Keyed buckets retain insertion order without scanning/copying all
+    // same-URL entries for each tab update or removal.
+    if (entries.delete(tabId) && entries.size === 0) {
       this.reverseUrlLookup.delete(urlKey);
-    } else {
-      this.reverseUrlLookup.set(urlKey, filteredEntries);
     }
   }
 
@@ -1266,13 +1263,20 @@ class TabManager {
     const lockKey = `${currentTab.windowId}\u0000${parsedUrl.href}`;
     // Unique URLs need no serial duplicate operation; pending operations still
     // use the original path, and candidates are revalidated inside the queue.
-    if (!this.duplicateOperationQueues.has(lockKey) &&
-        !(this.reverseUrlLookup.get(parsedUrl.href) || []).some(entry =>
-            entry.windowId === currentTab.windowId && entry.tabId !== currentTab.id)) return;
+    if (!this.duplicateOperationQueues.has(lockKey)) {
+      let hasCandidate = false;
+      for (const entry of this.reverseUrlLookup.get(parsedUrl.href)?.values() || []) {
+        if (entry.windowId === currentTab.windowId && entry.tabId !== currentTab.id) {
+          hasCandidate = true;
+          break;
+        }
+      }
+      if (!hasCandidate) return;
+    }
 
     return this._runDuplicateOperationSerially(lockKey, async () => {
       const candidateTabIds = new Set([currentTab.id]);
-      for (const entry of this.reverseUrlLookup.get(parsedUrl.href) || []) {
+      for (const entry of this.reverseUrlLookup.get(parsedUrl.href)?.values() || []) {
         if (entry.windowId === currentTab.windowId) candidateTabIds.add(entry.tabId);
       }
       if (candidateTabIds.size <= 1) return;

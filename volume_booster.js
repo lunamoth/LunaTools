@@ -238,6 +238,10 @@
         #targetVolume = 1.0;
         #allowNewSetup = false;
 
+        hasRoutedMedia() {
+            return this.#hasSetupMedia;
+        }
+
         setUserInteracted() {
             this.#userHasInteracted = true;
         }
@@ -292,7 +296,7 @@
             this.#allowNewSetup = isActivated;
         }
 
-        async updateAllVolumes(isActivated, multiplier) {
+        async updateAllVolumes(isActivated, multiplier, observeShadowRoot) {
             // 비동기 AudioContext 재개가 역순으로 끝나더라도 마지막 사용자 상태를 적용합니다.
             this.setDesiredActivation(isActivated, multiplier);
             const generation = this.#volumeUpdateGeneration;
@@ -314,7 +318,7 @@
             if (!isActivated) return true;
 
             const isCancelled = () => generation !== this.#volumeUpdateGeneration;
-            await this.#processMediaInNodes([document.documentElement], context, isCancelled);
+            await this.#processMediaInNodes([document.documentElement], context, isCancelled, observeShadowRoot);
             if (isCancelled()) return false;
             return true;
         }
@@ -338,13 +342,13 @@
             }
         }
 
-        async processNewNodes(nodeList) {
+        async processNewNodes(nodeList, observeShadowRoot) {
             const generation = this.#volumeUpdateGeneration;
             const context = await this.ensureContextIsRunning();
             if (!context || !nodeList?.length || generation !== this.#volumeUpdateGeneration) return;
 
             const isCancelled = () => generation !== this.#volumeUpdateGeneration || !this.#allowNewSetup;
-            await this.#processMediaInNodes(nodeList, context, isCancelled);
+            await this.#processMediaInNodes(nodeList, context, isCancelled, observeShadowRoot);
         }
 
         handleAddedNodes() {
@@ -525,11 +529,14 @@
             }
         }
 
-        async #processMediaInNodes(nodeList, context, isCancelled = () => false) {
+        async #processMediaInNodes(nodeList, context, isCancelled = () => false, observeShadowRoot) {
             const processedMedia = new WeakSet();
-            await visitElementsOnce(nodeList, element => {
+            await visitElementsOnce(nodeList, (element, shadowRoot) => {
+                // Register before entering the discovered root, so mutations
+                // during a yielded scan are queued by the same observer.
+                if (shadowRoot) observeShadowRoot?.(shadowRoot);
                 let media = element.matches('video, audio') ? element : null;
-                if (element.matches('source') && element.parentElement?.matches('video, audio')) {
+                if (!media && element.matches('source') && element.parentElement?.matches('video, audio')) {
                     media = element.parentElement;
                 }
                 if (!media || processedMedia.has(media)) return;
@@ -695,6 +702,7 @@
         #indicatorRestoreFrame = null;
         #observedMutationRoots = new Set();
         #boundHandleMediaReady = this.#handleMediaReady.bind(this);
+        #boundObserveMutationRoot = this.#observeMutationRoot.bind(this);
 
         #handleMediaReady(event) {
             const mediaElement = event?.target;
@@ -710,8 +718,14 @@
         }
 
         #queueAddedNodes(nodes) {
+            // The pending full scan already covers connected additions. Keep
+            // the queue bounded even when a page inserts a very large subtree.
+            if (this.#needsFullDocumentScan) {
+                this.#schedulePendingNodeScan();
+                return;
+            }
             for (const node of nodes) {
-                if (!this.#shouldQueueAddedNode(node)) continue;
+                if (!this.#shouldQueueAddedNode(node) || this.#pendingAddedNodes.has(node)) continue;
 
                 if (this.#pendingAddedNodes.size >= CONFIG.MAX_PENDING_NODE_COUNT) {
                     this.#pendingAddedNodes.clear();
@@ -775,10 +789,20 @@
             }
         }
 
-        async #observeAccessibleShadowRoots(rootNodes) {
-            return visitElementsOnce(rootNodes, (_element, shadowRoot) => {
-                if (shadowRoot) this.#observeMutationRoot(shadowRoot);
-            }, () => !this.#requestedActivation);
+        #stopUnusedDOMObserver() {
+            // No createMediaElementSource() succeeded: there is no audio graph
+            // to reconnect while OFF. ON will observe and scan the live DOM again.
+            if (!this.#domObserver || this.#audioProcessor.hasRoutedMedia()) return;
+            this.#domObserver.disconnect();
+            for (const rootNode of this.#observedMutationRoots) {
+                rootNode.removeEventListener('loadedmetadata', this.#boundHandleMediaReady, true);
+            }
+            this.#observedMutationRoots.clear();
+            this.#domObserver = null;
+            if (this.#indicatorRestoreFrame !== null) {
+                window.cancelAnimationFrame(this.#indicatorRestoreFrame);
+                this.#indicatorRestoreFrame = null;
+            }
         }
 
         #schedulePendingNodeScan() {
@@ -814,15 +838,13 @@
                 if (this.#needsFullDocumentScan) {
                     this.#pendingAddedNodes.clear();
                     this.#needsFullDocumentScan = false;
-                    await this.#observeAccessibleShadowRoots([document.documentElement]);
                     if (!this.#requestedActivation) return;
-                    await this.#audioProcessor.updateAllVolumes(this.#isActivated, CONFIG.VOLUME_MULTIPLIER);
+                    await this.#audioProcessor.updateAllVolumes(this.#isActivated, CONFIG.VOLUME_MULTIPLIER, this.#boundObserveMutationRoot);
                 } else {
                     const nodes = Array.from(this.#pendingAddedNodes);
                     this.#pendingAddedNodes.clear();
-                    await this.#observeAccessibleShadowRoots(nodes);
                     if (!this.#requestedActivation) return;
-                    await this.#audioProcessor.processNewNodes(nodes);
+                    await this.#audioProcessor.processNewNodes(nodes, this.#boundObserveMutationRoot);
                 }
             } finally {
                 this.#isFlushingPendingNodes = false;
@@ -867,15 +889,17 @@
                         if (!this.#domObserver) {
                             this.#setupDOMObserver();
                         }
-                        await this.#observeAccessibleShadowRoots([document.documentElement]);
                     }
                     if (targetActivation !== this.#requestedActivation) continue;
 
                     const multiplier = CONFIG.VOLUME_MULTIPLIER;
-                    const applied = await this.#audioProcessor.updateAllVolumes(targetActivation, multiplier);
+                    const applied = await this.#audioProcessor.updateAllVolumes(targetActivation, multiplier, this.#boundObserveMutationRoot);
                     if (!applied) continue;
                     this.#isActivated = targetActivation;
-                    if (!this.#isActivated) this.#clearPendingNodeScan();
+                    if (!this.#isActivated) {
+                        this.#clearPendingNodeScan();
+                        this.#stopUnusedDOMObserver();
+                    }
                     if (this.#isActivated) this.#uiController.ensureCreated();
                     this.#uiController.update(this.#isActivated, multiplier);
                     if (this.#isActivated && (this.#pendingAddedNodes.size || this.#needsFullDocumentScan)) {
@@ -917,25 +941,20 @@
             if (this.#domObserver) return;
 
             this.#domObserver = new MutationObserver((mutationsList) => {
-                const addedNodes = [];
                 let hasRemovedNodes = false;
                 let hasAddedNodes = false;
                 for (const mutation of mutationsList) {
                     if (mutation.type === 'attributes') {
                         if (this.#shouldQueueAttributeTarget(mutation.target)) {
                             hasAddedNodes = true;
-                            if (this.#requestedActivation) addedNodes.push(mutation.target);
                         }
                     } else {
-                        // 대량의 노드를 인자로 펼칠 때 엔진의 인자 개수 제한을 넘지 않게 합니다.
                         if (mutation.addedNodes.length) {
                             hasAddedNodes = true;
-                            if (this.#requestedActivation) {
-                                for (const node of mutation.addedNodes) addedNodes.push(node);
-                            }
                         }
                         if (mutation.removedNodes.length) hasRemovedNodes = true;
                     }
+                    if (hasAddedNodes && hasRemovedNodes) break;
                 }
 
                 // OFF 상태에서는 새 DOM의 ShadowRoot/하위 요소를 매번 전수
@@ -957,7 +976,18 @@
                 if (hasAddedNodes) {
                     this.#audioProcessor.handleAddedNodes();
                     if (this.#requestedActivation) {
-                        this.#queueAddedNodes(addedNodes);
+                        // Consume mutation nodes lazily; the bounded queue can
+                        // stop without copying every node in a huge batch.
+                        const isMediaAttribute = target => this.#shouldQueueAttributeTarget(target);
+                        this.#queueAddedNodes((function* () {
+                            for (const mutation of mutationsList) {
+                                if (mutation.type === 'attributes') {
+                                    if (isMediaAttribute(mutation.target)) yield mutation.target;
+                                } else {
+                                    yield* mutation.addedNodes;
+                                }
+                            }
+                        })());
                     }
                 }
             });

@@ -803,12 +803,21 @@ async function lunaToolsWriteTextToClipboard(text) {
 
     const KB_NAV_Utils = {
       debounce(func, waitMs) {
-        let timeoutId;
+        let timeoutId = null;
         const debounced = function (...args) {
-          clearTimeout(timeoutId);
-          timeoutId = setTimeout(() => func.apply(this, args), waitMs);
+          debounced.cancel();
+          timeoutId = setTimeout(() => {
+            timeoutId = null;
+            func.apply(this, args);
+          }, waitMs);
         };
-        debounced.cancel = () => clearTimeout(timeoutId);
+        // Ordinary typing, clicking and focus changes call cancel too. Avoid
+        // crossing the browser timer API boundary when no navigation is queued.
+        debounced.cancel = () => {
+          if (timeoutId === null) return;
+          clearTimeout(timeoutId);
+          timeoutId = null;
+        };
         return debounced;
       },
       throttle(func, waitMs) {
@@ -1085,25 +1094,27 @@ async function lunaToolsWriteTextToClipboard(text) {
       // Both keydown and the delayed commit re-evaluate the DOM, so no observer
       // or periodic reactivation is needed on ordinary pages.
       constructor() { this.cachedLinks = null; }
+      static FOCUSABLE_TAGS = new Set(['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON']);
+      static MEDIA_TAGS = new Set(['VIDEO', 'AUDIO', 'CANVAS', 'IFRAME', 'EMBED', 'OBJECT']);
+      static ARROW_KEY_ROLES = new Set([
+        'application', 'combobox', 'grid', 'gridcell', 'listbox', 'menu', 'menubar',
+        'menuitem', 'option', 'radio', 'searchbox', 'slider', 'spinbutton', 'tab',
+        'tablist', 'textbox', 'tree', 'treegrid', 'treeitem'
+      ]);
       isElementFocusableInput(element) {
         if (!element || element.nodeType !== Node.ELEMENT_NODE) return false;
         if (element.isContentEditable) return true;
 
         const tagName = String(element.tagName || '').toUpperCase();
-        if (['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON'].includes(tagName)) {
+        if (KB_NAV_DomLinkFinder.FOCUSABLE_TAGS.has(tagName)) {
           return !element.disabled;
         }
-        if (['VIDEO', 'AUDIO', 'CANVAS', 'IFRAME', 'EMBED', 'OBJECT'].includes(tagName)) {
+        if (KB_NAV_DomLinkFinder.MEDIA_TAGS.has(tagName)) {
           return true;
         }
 
         const role = String(element.getAttribute?.('role') || '').toLowerCase();
-        const arrowKeyRoles = new Set([
-          'application', 'combobox', 'grid', 'gridcell', 'listbox', 'menu', 'menubar',
-          'menuitem', 'option', 'radio', 'searchbox', 'slider', 'spinbutton', 'tab',
-          'tablist', 'textbox', 'tree', 'treegrid', 'treeitem'
-        ]);
-        if (arrowKeyRoles.has(role)) return true;
+        if (KB_NAV_DomLinkFinder.ARROW_KEY_ROLES.has(role)) return true;
 
         return Boolean(element.matches?.('.CodeMirror, .monaco-editor, .ace_editor'));
       }
