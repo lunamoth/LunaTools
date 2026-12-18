@@ -384,10 +384,11 @@
             for (const mediaRef of this.#trackedMediaRefs) {
                 if (!mediaRef.deref()) this.#trackedMediaRefs.delete(mediaRef);
             }
-            for (const mediaRef of Array.from(this.#disconnectedMediaRefs)) {
+            // Only delete the current dead entry; no snapshot array needed.
+            for (const mediaRef of this.#disconnectedMediaRefs) {
                 if (!mediaRef.deref()) this.#disconnectedMediaRefs.delete(mediaRef);
             }
-            for (const mediaRef of Array.from(this.#pendingDetachedMediaRefs)) {
+            for (const mediaRef of this.#pendingDetachedMediaRefs) {
                 if (!mediaRef.deref()) this.#pendingDetachedMediaRefs.delete(mediaRef);
             }
         }
@@ -768,10 +769,12 @@
         }
 
         #pruneDetachedMutationRoots() {
-            if (!this.#domObserver || this.#observedMutationRoots.size === 0) return;
+            // The stable Document is always observed. With no ShadowRoot,
+            // there is nothing to prune on ordinary page DOM removals.
+            if (!this.#domObserver || this.#observedMutationRoots.size <= 1) return;
 
             let removedObservedRoot = false;
-            for (const rootNode of Array.from(this.#observedMutationRoots)) {
+            for (const rootNode of this.#observedMutationRoots) {
                 if (!(rootNode instanceof ShadowRoot) || rootNode.host?.isConnected) continue;
                 rootNode.removeEventListener('loadedmetadata', this.#boundHandleMediaReady, true);
                 this.#observedMutationRoots.delete(rootNode);

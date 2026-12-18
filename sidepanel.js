@@ -4872,13 +4872,22 @@ document.addEventListener('DOMContentLoaded', function() {
           if (!matchesSearch(session)) continue;
           matchCount += 1;
 
-          const entry = { session, index, timestamp: getSessionTimestamp(session) };
           if (heap.length < limit) {
-            heap.push(entry);
+            heap.push({ session, index, timestamp: getSessionTimestamp(session) });
             bubbleUpWorst(heap.length - 1);
-          } else if (compareSessionRenderEntries(entry, heap[0]) < 0) {
-            heap[0] = entry;
-            sinkDownWorst(0);
+          } else {
+            const worst = heap[0];
+            const pinned = session.isPinned === true;
+            const worstPinned = worst.session.isPinned === true;
+            // A later unpinned session cannot outrank a pinned worst entry.
+            // Avoid parsing its ID or allocating a rejected heap entry.
+            if (!pinned && worstPinned) continue;
+            const timestamp = getSessionTimestamp(session);
+            if ((pinned && !worstPinned) || timestamp > worst.timestamp) {
+              // Equal timestamps preserve the earlier storage index.
+              heap[0] = { session, index, timestamp };
+              sinkDownWorst(0);
+            }
           }
         }
 

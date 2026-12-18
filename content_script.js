@@ -26,8 +26,8 @@ function lunaToolsIsProtectedInputEvent(event, { includeControls = false, includ
     if (!allowNonEditableControls && includeActiveElement && element instanceof HTMLElement && element.tabIndex >= 0 && (element === document.activeElement || element.matches(':focus'))) return true;
     const editableValue = element.getAttribute('contenteditable');
     if (editableValue !== null && editableValue.toLowerCase() !== 'false') return true;
-    const roles = String(element.getAttribute('role') || '').toLowerCase().split(/\s+/);
-    if (roles.some(role => lunaToolsInputRoles.has(role) || (!allowNonEditableControls && role === 'application') || (includeControls && lunaToolsControlRoles.has(role)))) return true;
+    const roleValue = element.getAttribute('role');
+    if (roleValue && roleValue.toLowerCase().split(/\s+/).some(role => lunaToolsInputRoles.has(role) || (!allowNonEditableControls && role === 'application') || (includeControls && lunaToolsControlRoles.has(role)))) return true;
     if (includeControls && element.matches('button, label, summary, video, audio, canvas, iframe, object, embed, [draggable="true"]')) return true;
 
     candidates.push(element.parentElement || element.getRootNode?.().host);
@@ -320,24 +320,46 @@ async function lunaToolsWriteTextToClipboard(text) {
     const currentParams = new URLSearchParams(currentSearch);
     const expectedParams = new URLSearchParams(expectedSearch);
 
-    for (const key of new Set(expectedParams.keys())) {
-      const unmatchedCurrentValues = currentParams.getAll(key);
-      let wildcardCount = 0;
-      for (const expectedValue of expectedParams.getAll(key)) {
-        // A rule such as "?v=" is commonly used as a URL-prefix rule and
-        // means that the parameter must exist, regardless of its value.
-        // Match specific values first: consuming a wildcard immediately can
-        // steal the only occurrence needed by a later specific condition.
-        // Count wildcards separately to retain duplicate-key multiplicity.
-        if (expectedValue === '') {
-          wildcardCount += 1;
-          continue;
+    // Small query strings are cheaper with native getAll() than with nested
+    // Maps. Use the bounded original algorithm for the common case.
+    if (currentParams.size <= 16 && expectedParams.size <= 16) {
+      for (const key of new Set(expectedParams.keys())) {
+        const unmatched = currentParams.getAll(key);
+        let wildcards = 0;
+        for (const value of expectedParams.getAll(key)) {
+          if (value === '') { wildcards++; continue; }
+          const index = unmatched.indexOf(value);
+          if (index === -1) return false;
+          unmatched.splice(index, 1);
         }
-        const matchingIndex = unmatchedCurrentValues.indexOf(expectedValue);
-        if (matchingIndex === -1) return false;
-        unmatchedCurrentValues.splice(matchingIndex, 1);
+        if (unmatched.length < wildcards) return false;
       }
-      if (unmatchedCurrentValues.length < wildcardCount) return false;
+      return true;
+    }
+
+    // Group required values once, and count only current keys used by the
+    // rule. This preserves wildcard and duplicate-key multiplicity without
+    // repeated getAll(), indexOf() and splice() scans on long query strings.
+    const required = new Map();
+    for (const [key, value] of expectedParams) {
+      let entry = required.get(key);
+      if (!entry) {
+        entry = { total: 0, available: 0, values: new Map() };
+        required.set(key, entry);
+      }
+      entry.total++;
+      if (value !== '') entry.values.set(value, (entry.values.get(value) || 0) + 1);
+    }
+    for (const [key, value] of currentParams) {
+      const entry = required.get(key);
+      if (!entry) continue;
+      entry.available++;
+      const remaining = entry.values.get(value);
+      if (remaining === 1) entry.values.delete(value);
+      else if (remaining > 1) entry.values.set(value, remaining - 1);
+    }
+    for (const entry of required.values()) {
+      if (entry.available < entry.total || entry.values.size !== 0) return false;
     }
     return true;
   }

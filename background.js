@@ -256,8 +256,9 @@ function formatUtcDate(date) {
   return `${year}-${month}-${day}`;
 }
 
+let exchangeRatePublicationFormatter = null;
 function getZonedDateTimeParts(now = Date.now(), timeZone = EXCHANGE_RATE_PUBLICATION_TIME_ZONE) {
-  const formatter = new Intl.DateTimeFormat('en-CA', {
+  const formatter = (timeZone === EXCHANGE_RATE_PUBLICATION_TIME_ZONE && exchangeRatePublicationFormatter) || new Intl.DateTimeFormat('en-CA', {
     timeZone,
     year: 'numeric',
     month: '2-digit',
@@ -266,6 +267,7 @@ function getZonedDateTimeParts(now = Date.now(), timeZone = EXCHANGE_RATE_PUBLIC
     minute: '2-digit',
     hourCycle: 'h23'
   });
+  if (timeZone === EXCHANGE_RATE_PUBLICATION_TIME_ZONE) exchangeRatePublicationFormatter = formatter;
   const parts = Object.fromEntries(
     formatter.formatToParts(new Date(now))
       .filter((part) => part.type !== 'literal')
@@ -842,6 +844,7 @@ async function mayMoveTabIndividually(id, sourceWindowId, expectedPinned) {
 class TabManager {
   constructor() {
     this.urlCache = new Map();
+    this.windowTabIds = new Map();
     this.reverseUrlLookup = new Map();
     this.duplicateOperationQueues = new Map();
     // A timed-out remove() is still a live Chrome request. Do not issue a
@@ -943,6 +946,17 @@ class TabManager {
       this._removeTabIdFromReverseLookup(tabId, previousCacheEntry.url.href);
     }
 
+    // Keep a window index alongside the URL index; window-close events must
+    // not scan every other open tab again for every removed tab.
+    if (previousCacheEntry && previousCacheEntry.windowId !== windowId) {
+      this._removeTabIdFromWindowLookup(tabId, previousCacheEntry.windowId);
+    }
+    let windowIds = this.windowTabIds.get(windowId);
+    if (!windowIds) {
+      windowIds = new Set();
+      this.windowTabIds.set(windowId, windowIds);
+    }
+    windowIds.add(tabId);
     this.urlCache.set(tabId, { url: parsedUrl, windowId });
 
     const urlKey = parsedUrl.href;
@@ -967,6 +981,7 @@ class TabManager {
 
     const cachedInfo = this.urlCache.get(tabId);
     this.urlCache.delete(tabId);
+    if (cachedInfo) this._removeTabIdFromWindowLookup(tabId, cachedInfo.windowId);
 
     const urlKeysToClean = new Set();
     if (urlInstanceOrString) {
@@ -998,18 +1013,20 @@ class TabManager {
     }
   }
 
+  _removeTabIdFromWindowLookup(tabId, windowId) {
+    const ids = this.windowTabIds.get(windowId);
+    if (ids && ids.delete(tabId) && ids.size === 0) this.windowTabIds.delete(windowId);
+  }
+
   _removeWindowTabsFromCache(windowId) {
     if (typeof windowId !== 'number') return;
-
-    const entriesToRemove = [];
-    for (const [tabId, cachedInfo] of this.urlCache.entries()) {
-      if (cachedInfo.windowId === windowId) {
-        entriesToRemove.push([tabId, cachedInfo.url]);
-      }
-    }
-
-    for (const [tabId, cachedUrl] of entriesToRemove) {
-      this._removeUrlFromCache(tabId, cachedUrl);
+    const ids = this.windowTabIds.get(windowId);
+    if (!ids) return;
+    // Deleting the current Set entry during iteration is safe; cache removal
+    // is synchronous and never adds another entry to this bucket.
+    for (const tabId of ids) {
+      const cachedInfo = this.urlCache.get(tabId);
+      this._removeUrlFromCache(tabId, cachedInfo?.url);
     }
   }
 
@@ -1025,6 +1042,7 @@ class TabManager {
       }
 
       this.urlCache.clear();
+      this.windowTabIds.clear();
       this.reverseUrlLookup.clear();
       allTabs.forEach(tab => {
         if (!this._isValidTabForProcessing(tab)) return;
@@ -1187,11 +1205,11 @@ class TabManager {
     return pathA.localeCompare(pathB);
   }
 
-  async checkForDuplicateAndFocusExisting(tab, { currentBecameDuplicate = false } = {}) {
+  async checkForDuplicateAndFocusExisting(tab, { currentBecameDuplicate = false, parsedLiveUrl = null } = {}) {
     if (!this._isValidTabForProcessing(tab)) return;
 
     const tabUrlString = this._getTabUrlString(tab);
-    const parsedUrl = this._tryParseUrl(tabUrlString);
+    const parsedUrl = parsedLiveUrl || this._tryParseUrl(tabUrlString);
     if (!parsedUrl) return;
 
     const cachedInfo = this.urlCache.get(tab.id);
@@ -1742,7 +1760,7 @@ class TabManager {
     }
   }
 
-  async handleTabUpdate(tab, { currentBecameDuplicate = false } = {}) {
+  async handleTabUpdate(tab, { currentBecameDuplicate = false, parsedLiveUrl = null } = {}) {
     if (!this._isValidTabForProcessing(tab)) return;
 
     const newUrlString = this._getTabUrlString(tab);
@@ -1756,7 +1774,8 @@ class TabManager {
       return;
     }
 
-    const newParsedUrl = this._tryParseUrl(newUrlString);
+    const newParsedUrl = parsedLiveUrl || (oldCachedInfo?.url.href === newUrlString
+      ? oldCachedInfo.url : this._tryParseUrl(newUrlString));
     if (!newParsedUrl) {
         this.pendingDuplicateNavigation.delete(tab.id);
         if (oldCachedInfo) this._removeUrlFromCache(tab.id, oldCachedInfo.url);
@@ -1786,9 +1805,9 @@ class TabManager {
     // Preserve both the explicit navigation event and the earlier
     // pending-navigation evidence when selecting the original surviving tab.
     if (currentBecameDuplicate || urlChanged || windowChanged || committedPendingNavigation) {
-      await this.checkForDuplicateAndFocusExisting(tab, { currentBecameDuplicate: true });
+      await this.checkForDuplicateAndFocusExisting(tab, { currentBecameDuplicate: true, parsedLiveUrl: newParsedUrl });
     } else if (tab.status === 'complete' && oldCachedInfo && oldCachedInfo.url.href === newParsedUrl.href) {
-      await this.checkForDuplicateAndFocusExisting(tab, { currentBecameDuplicate: false });
+      await this.checkForDuplicateAndFocusExisting(tab, { currentBecameDuplicate: false, parsedLiveUrl: newParsedUrl });
     }
   }
 
@@ -2066,10 +2085,13 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
     const liveTab = await chrome.tabs.get(tabId);
     if (pendingTabUpdateTokens.get(tabId) !== token ||
         !tabManager._isValidTabForProcessing(liveTab)) return;
-    const eventUrl = tabManager._tryParseUrl(token.eventUrl);
-    const liveUrl = tabManager._tryParseUrl(tabManager._getTabUrlString(liveTab));
+    const liveUrlString = tabManager._getTabUrlString(liveTab);
+    const cachedUrl = tabManager.urlCache.get(tabId)?.url;
+    const liveUrl = cachedUrl?.href === liveUrlString ? cachedUrl : tabManager._tryParseUrl(liveUrlString);
+    const eventUrl = token.eventUrl === liveUrlString ? liveUrl : tabManager._tryParseUrl(token.eventUrl);
     await tabManager.handleTabUpdate(liveTab, {
-      currentBecameDuplicate: Boolean(eventUrl && liveUrl && eventUrl.href === liveUrl.href)
+      currentBecameDuplicate: Boolean(eventUrl && liveUrl && eventUrl.href === liveUrl.href),
+      parsedLiveUrl: liveUrl
     });
   } catch (error) {
     if (pendingTabUpdateTokens.get(tabId) !== token) return;
