@@ -462,19 +462,8 @@ document.addEventListener('DOMContentLoaded', () => {
         return Object.keys(normalized).length > 0 ? normalized : null;
     };
 
-    const getSessionRestoreWindowCount = (tabs) => {
-        const windowKeys = new Set();
-        for (const tab of tabs) {
-            const windowKey = tab.windowId === undefined || tab.windowId === null
-                ? 'single-window'
-                : String(tab.windowId);
-            windowKeys.add(windowKey);
-        }
-        return windowKeys.size;
-    };
-
     const validateSessionMetadata = (tabs, contextMessage) => {
-        const groupMetadataByKey = new Map();
+        let groupMetadataByKey;
         const windowPrivacyByKey = new Map();
 
         for (const tab of tabs) {
@@ -489,19 +478,19 @@ document.addEventListener('DOMContentLoaded', () => {
 
             if (!Number.isSafeInteger(tab.groupId) || tab.groupId < 0) continue;
 
+            // Group fields have already been normalized and type-checked.
+            groupMetadataByKey ??= new Map();
             const groupKey = `${windowKey}:${tab.groupId}`;
-            const groupInfo = tab.groupInfo;
-            const signature = JSON.stringify([
-                typeof groupInfo?.title === 'string' ? groupInfo.title : '',
-                groupInfo?.color,
-                groupInfo?.collapsed
-            ]);
-
-            if (groupMetadataByKey.has(groupKey) && groupMetadataByKey.get(groupKey) !== signature) {
+            const info = tab.groupInfo;
+            const previous = groupMetadataByKey.get(groupKey);
+            if (!previous) {
+                groupMetadataByKey.set(groupKey, info);
+            } else if ((previous.title ?? '') !== (info.title ?? '') ||
+                previous.color !== info.color || previous.collapsed !== info.collapsed) {
                 throw new Error(`${contextMessage}의 같은 탭 그룹에 서로 다른 그룹 정보가 들어 있습니다.`);
             }
-            groupMetadataByKey.set(groupKey, signature);
         }
+        return windowPrivacyByKey.size;
     };
 
     const normalizeSessions = (value) => {
@@ -514,6 +503,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
         let totalTabCount = 0;
         const seenSessionIds = new Set();
+        const urlCache = new Map();
         return value.map((session, sessionIndex) => {
             const sessionName = typeof session?.name === 'string' ? session.name.trim() : '';
             const validSession = isRecord(session) &&
@@ -548,7 +538,12 @@ document.addEventListener('DOMContentLoaded', () => {
                     throw new Error(`${sessionIndex + 1}번째 세션의 ${tabIndex + 1}번째 탭 데이터가 올바르지 않습니다.`);
                 }
 
-                const normalizedUrl = normalizeSafeSessionUrl(tab.url);
+                // Repeated snapshots often contain many of the same tabs.
+                let normalizedUrl = urlCache.get(tab.url);
+                if (!normalizedUrl) {
+                    normalizedUrl = normalizeSafeSessionUrl(tab.url);
+                    if (normalizedUrl && urlCache.size < 512) urlCache.set(tab.url, normalizedUrl);
+                }
                 const validTab = normalizedUrl &&
                     (!hasOwn(tab, 'title') || typeof tab.title === 'string') &&
                     (!hasOwn(tab, 'pinned') || typeof tab.pinned === 'boolean') &&
@@ -586,9 +581,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 return normalizedTab;
             });
 
-            validateSessionMetadata(normalizedTabs, `${sessionIndex + 1}번째 세션`);
+            const windowCount = validateSessionMetadata(normalizedTabs, `${sessionIndex + 1}번째 세션`);
 
-            if (getSessionRestoreWindowCount(normalizedTabs) > MAX_BACKUP_WINDOWS_PER_SESSION) {
+            if (windowCount > MAX_BACKUP_WINDOWS_PER_SESSION) {
                 throw new Error(`${sessionIndex + 1}번째 세션의 창 수가 너무 많습니다. 세션당 최대 ${MAX_BACKUP_WINDOWS_PER_SESSION}개까지 복원할 수 있습니다.`);
             }
 

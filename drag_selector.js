@@ -40,8 +40,7 @@
         }
     };
 
-    const matchesHostnameRule = (currentHostname, rawRule) => {
-        const hostname = normalizeHostname(currentHostname);
+    const matchesHostnameRule = (hostname, rawRule) => {
         const rule = parseHostnameRule(rawRule) || normalizeHostname(rawRule);
         return Boolean(rule) && (hostname === rule || hostname.endsWith(`.${rule}`));
     };
@@ -376,7 +375,9 @@
             // is a link the user selected for copying or opening.
             const rawHref = link?.getAttribute?.('href');
             if (!rawHref?.trim()) return null;
-            const href = typeof link.href === 'string' ? link.href : rawHref;
+            // Reading HTMLAnchorElement.href resolves the URL against the live base.
+            const resolvedHref = link.href;
+            const href = typeof resolvedHref === 'string' ? resolvedHref : rawHref;
             if (!href.trim()) return null;
 
             try {
@@ -410,10 +411,9 @@
                 ));
         }
 
-        #yieldLinkScanTask(task) {
-            return new Promise(resolve => {
-                setTimeout(() => resolve(this.#isLinkScanTaskUsable(task)), 0);
-            });
+        async #yieldLinkScanTask(task) {
+            await lunaToolsYieldScan();
+            return this.#isLinkScanTaskUsable(task);
         }
 
         #startLinkScan(rootNode) {
@@ -452,7 +452,9 @@
                 const walker = document.createNodeIterator(node, NodeFilter.SHOW_ELEMENT);
                 let element = walker.nextNode();
                 while (element) {
-                    if (task.selectionViewport || !this.#isLinkScanTaskUsable(task)) return task.links;
+                    // Non-links cannot contribute a URL. Check the live context
+                    // at each candidate and after yielding, not for every span.
+                    if (task.selectionViewport || task.cancelled || task.error) return task.links;
                     if (++visitedElements > DragSelector.CONFIG.LIMITS.MAX_SCAN_ELEMENTS) {
                         // 미리보기의 메모리·작업량은 제한하되, 큰 페이지라는
                         // 이유만으로 사용자가 선택한 작업을 취소하지 않습니다.
@@ -460,8 +462,10 @@
                         if (this.#isDragging && this.#activeLinkScanTask === task) this.#updateIndicatorText();
                         return task.links;
                     }
-                    if (element.shadowRoot) queue.push(element.shadowRoot);
+                    const shadowRoot = element.shadowRoot;
+                    if (shadowRoot) queue.push(shadowRoot);
                     if (element.matches('a[href]')) {
+                        if (!this.#isLinkScanTaskUsable(task)) return task.links;
                         if (++candidateLinks > DragSelector.CONFIG.LIMITS.MAX_SCAN_LINKS) {
                             task.previewTruncated = true;
                             if (this.#isDragging && this.#activeLinkScanTask === task) this.#updateIndicatorText();
@@ -496,14 +500,17 @@
             let sliceElements = 0;
 
             for (let index = 0; index < queue.length; index += 1) {
+                if (!this.#isLinkScanTaskUsable(task)) return null;
                 const node = queue[index];
                 if (!node) continue;
                 const walker = document.createNodeIterator(node, NodeFilter.SHOW_ELEMENT);
                 let element = walker.nextNode();
                 while (element) {
-                    if (!this.#isLinkScanTaskUsable(task)) return null;
-                    if (element.shadowRoot) queue.push(element.shadowRoot);
+                    if (task.cancelled || task.error) return null;
+                    const shadowRoot = element.shadowRoot;
+                    if (shadowRoot) queue.push(shadowRoot);
                     if (element.matches('a[href]')) {
+                        if (!this.#isLinkScanTaskUsable(task)) return null;
                         const url = this.#getLinkUrl(element);
                         if (url && ['http:', 'https:'].includes(url.protocol) &&
                             !url.username && !url.password && url.hostname &&
@@ -1230,8 +1237,9 @@
     };
 
     const isDragDisabledForCurrentSite = (disabledDragSites) => {
-        const currentHostname = getCurrentHostname();
         const disabledSites = Array.isArray(disabledDragSites) ? disabledDragSites : [];
+        if (!disabledSites.length) return false;
+        const currentHostname = normalizeHostname(getCurrentHostname());
         return disabledSites.some(site => matchesHostnameRule(currentHostname, site));
     };
 
@@ -1285,8 +1293,8 @@
     void loadAndSyncDragSelectorState();
 
     try {
-        chrome.storage.onChanged.addListener((changes, areaName) => {
-            if (areaName !== 'sync' || !changes.disabledDragSites) return;
+        lunaToolsOnSyncChange(changes => {
+            if (!changes.disabledDragSites) return;
 
             // 초기 storage.get보다 최신인 설정 변경이 도착했다면, 늦게 도착한 초기 콜백이
             // 새 설정을 덮어쓰며 드래그 훅을 재활성화하지 못하도록 세대를 무효화합니다.

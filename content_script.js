@@ -46,6 +46,34 @@ function lunaToolsIsProtectedInputEvent(event, { includeControls = false, includ
   return false;
 }
 
+// Site and drag settings live in sync. Avoid delivering large local session
+// changes to every open page. Older engines expose only the global event.
+function lunaToolsOnSyncChange(listener) {
+  try {
+    const event = chrome.storage.sync.onChanged;
+    if (typeof event?.addListener === 'function') {
+      event.addListener(listener);
+      return;
+    }
+  } catch (_) {}
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === 'sync') listener(changes);
+  });
+}
+
+// Start another ordinary browser task between DOM slices. Chaining zero-
+// delay timers adds a delay per slice on large pages. Keep timer throttling
+// for hidden documents and fall back if the scheduler is unavailable.
+async function lunaToolsYieldScan() {
+  if (document.visibilityState === 'visible' && typeof globalThis.scheduler?.postTask === 'function') {
+    try {
+      await globalThis.scheduler.postTask(() => {});
+      return;
+    } catch (_) {}
+  }
+  await new Promise(resolve => setTimeout(resolve, 0));
+}
+
 // Web Components가 미디어를 open/closed Shadow DOM 안에 숨겨도 PiP/영상 회전과
 // 후속 미디어 기능이 같은 기준으로 실제 요소를 찾을 수 있게 합니다.
 const lunaToolsStandardShadowHosts = new Set([
@@ -54,7 +82,9 @@ const lunaToolsStandardShadowHosts = new Set([
 ]);
 function lunaToolsGetAccessibleShadowRoot(element) {
   if (!(element instanceof HTMLElement)) return null;
-  if (element.shadowRoot) return element.shadowRoot;
+  const openRoot = element.shadowRoot;
+  // Named form controls can mask shadowRoot on an HTMLFormElement.
+  if (openRoot instanceof ShadowRoot) return openRoot;
 
   // attachShadow() also supports ordinary HTML hosts such as div and span.
   // Limit bridge calls to possible hosts (including custom elements) rather
@@ -90,28 +120,17 @@ function lunaToolsHighestScore(items, score) {
 function lunaToolsFindElementsAcrossShadowRoots(selector) {
   const matches = [];
   const roots = [document];
-  const visitedRoots = new WeakSet();
-  const visitedElements = new WeakSet();
-
+  // This synchronous walk never yields or follows assigned slots. Each
+  // shadow tree has exactly one host and is disjoint from the light DOM.
   for (let rootIndex = 0; rootIndex < roots.length; rootIndex += 1) {
     const root = roots[rootIndex];
-    if (!root || visitedRoots.has(root)) continue;
-    visitedRoots.add(root);
-
+    const found = root.querySelectorAll(selector);
+    for (const match of found) matches.push(match);
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
-    let element = root.nodeType === Node.ELEMENT_NODE ? root : walker.nextNode();
-    while (element) {
-      if (!visitedElements.has(element)) {
-        visitedElements.add(element);
-        try {
-          if (element.matches(selector)) matches.push(element);
-        } catch (_) {
-        }
-
-        const shadowRoot = lunaToolsGetAccessibleShadowRoot(element);
-        if (shadowRoot && !visitedRoots.has(shadowRoot)) roots.push(shadowRoot);
-      }
-      element = walker.nextNode();
+    let element;
+    while ((element = walker.nextNode())) {
+      const shadowRoot = lunaToolsGetAccessibleShadowRoot(element);
+      if (shadowRoot) roots.push(shadowRoot);
     }
   }
 
@@ -260,14 +279,16 @@ async function lunaToolsWriteTextToClipboard(text) {
 
   // Preserve fresh storage reads, but reuse deterministic URL parsing across SPA navigation.
   // Two bounded caches keep lock and block interpretation separate.
-  const siteRuleParseCaches = [new Map(), new Map()];
+  const siteRuleParseCaches = [];
   function parseSiteRule(rawRule, { allowPath = false } = {}) {
     const entry = String(rawRule || '').trim();
-    const cache = siteRuleParseCaches[allowPath ? 1 : 0];
-    if (cache.has(entry)) return cache.get(entry);
+    const cache = siteRuleParseCaches[allowPath ? 1 : 0] ??= new Map();
+    const cached = cache.get(entry);
+    if (cached !== undefined) return cached; // null is a cached keyword, too.
     const result = parseSiteRuleUncached(entry, allowPath);
-    if (cache.size >= 256) cache.clear();
-    cache.set(entry, result);
+    // Keep the first rules hot across same-document navigations. Clearing
+    // on overflow causes cyclic misses on every pass over 257+ rules.
+    if (cache.size < 256) cache.set(entry, result);
     return result;
   }
 
@@ -301,23 +322,21 @@ async function lunaToolsWriteTextToClipboard(text) {
     }
   }
 
-  function matchesHostnameRule(currentHostname, ruleHostname) {
-    const hostname = normalizeHostname(currentHostname);
-    const rule = normalizeHostname(ruleHostname);
+  // Both operands are already normalized by the URL check and rule parser.
+  function matchesHostnameRule(hostname, rule) {
     return Boolean(rule) && (hostname === rule || hostname.endsWith(`.${rule}`));
   }
 
-  function matchesLockedSiteRule(currentUrl, rawRule) {
+  function matchesLockedSiteRule(currentUrl, rawRule, comparison) {
     const rule = parseSiteRule(rawRule);
     return Boolean(
       rule &&
-      matchesHostnameRule(currentUrl.hostname, rule.hostname) &&
+      matchesHostnameRule(comparison.hostname, rule.hostname) &&
       (!rule.port || getEffectiveUrlPort(currentUrl) === rule.port)
     );
   }
 
-  function includesSearchParameters(currentSearch, expectedSearch) {
-    const currentParams = new URLSearchParams(currentSearch);
+  function includesSearchParameters(currentParams, expectedSearch) {
     const expectedParams = new URLSearchParams(expectedSearch);
 
     // Small query strings are cheaper with native getAll() than with nested
@@ -368,7 +387,7 @@ async function lunaToolsWriteTextToClipboard(text) {
     return text.includes('%') ? text.replace(/%[0-9a-f]{2}/gi, escape => escape.toUpperCase()) : text;
   }
 
-  function matchesBlockedSiteRule(currentUrl, rawRule) {
+  function matchesBlockedSiteRule(currentUrl, rawRule, comparison) {
     const ruleText = String(rawRule || '').trim();
     if (!ruleText) return false;
 
@@ -381,15 +400,19 @@ async function lunaToolsWriteTextToClipboard(text) {
       // reserved delimiters and existing escapes intact (e.g. %2F is not /).
       const keyword = normalizeUrlEscapes(ruleText.replace(/[^\x21-\x7e]+/gu,
         part => encodeURIComponent(part.toWellFormed())));
-      if (normalizeUrlEscapes(currentUrl.href).includes(keyword)) return true;
+      comparison.href ??= normalizeUrlEscapes(currentUrl.href);
+      if (comparison.href.includes(keyword)) return true;
       // Only form-style query strings use a literal plus to represent a space.
       if (!keyword.includes('%20') || !currentUrl.search.includes('+')) return false;
-      const formUrl = new URL(currentUrl.href);
-      formUrl.search = currentUrl.search.replace(/\+/g, '%20');
-      return normalizeUrlEscapes(formUrl.href).includes(keyword);
+      if (comparison.formHref === undefined) {
+        const formUrl = new URL(currentUrl.href);
+        formUrl.search = currentUrl.search.replace(/\+/g, '%20');
+        comparison.formHref = normalizeUrlEscapes(formUrl.href);
+      }
+      return comparison.formHref.includes(keyword);
     }
 
-    if (!matchesHostnameRule(currentUrl.hostname, structuredRule.hostname)) {
+    if (!matchesHostnameRule(comparison.hostname, structuredRule.hostname)) {
       return false;
     }
 
@@ -406,13 +429,13 @@ async function lunaToolsWriteTextToClipboard(text) {
     // 위의 호스트·스킴·포트 검사는 먼저 통과해야 하므로 다른 도메인을
     // 단순 부분 문자열만으로 차단하지 않습니다. 그 밖의 경우 기존의
     // 경로 경계·쿼리 순서 무관 매칭을 그대로 사용합니다.
-    const currentPathQueryHash = currentUrl.pathname + currentUrl.search + currentUrl.hash;
-    if (normalizeUrlEscapes(currentPathQueryHash).startsWith(normalizeUrlEscapes(structuredRule.literalPathQueryHash))) {
+    comparison.pathQueryHash ??= normalizeUrlEscapes(currentUrl.pathname + currentUrl.search + currentUrl.hash);
+    if (comparison.pathQueryHash.startsWith(normalizeUrlEscapes(structuredRule.literalPathQueryHash))) {
       return true;
     }
 
     if (structuredRule.pathname) {
-      const currentPath = normalizeUrlEscapes(currentUrl.pathname.replace(/\/+$/, '') || '/');
+      const currentPath = comparison.path ??= normalizeUrlEscapes(currentUrl.pathname.replace(/\/+$/, '') || '/');
       const expectedPath = normalizeUrlEscapes(structuredRule.pathname);
       if (currentPath !== expectedPath && !currentPath.startsWith(`${expectedPath}/`)) {
         return false;
@@ -421,12 +444,13 @@ async function lunaToolsWriteTextToClipboard(text) {
 
     // A blocked URL rule describes a URL prefix/keyword. Extra query
     // parameters (including a different order) must not bypass the rule.
-    if (structuredRule.search && !includesSearchParameters(currentUrl.search, structuredRule.search)) {
-      return false;
+    if (structuredRule.search) {
+      comparison.params ??= new URLSearchParams(currentUrl.search);
+      if (!includesSearchParameters(comparison.params, structuredRule.search)) return false;
     }
 
     if (structuredRule.hash) {
-      const currentHash = normalizeUrlEscapes(currentUrl.hash.replace(/\/+$/, ''));
+      const currentHash = comparison.hash ??= normalizeUrlEscapes(currentUrl.hash.replace(/\/+$/, ''));
       const expectedHash = normalizeUrlEscapes(structuredRule.hash);
       if (currentHash !== expectedHash && !currentHash.startsWith(`${expectedHash}/`)) {
         return false;
@@ -516,13 +540,19 @@ async function lunaToolsWriteTextToClipboard(text) {
 
       siteSettingsHasRules = Boolean((Array.isArray(lockedSites) && lockedSites.length) ||
         (Array.isArray(blockedSites) && blockedSites.length));
-      if (Array.isArray(blockedSites) && blockedSites.some(rule => matchesBlockedSiteRule(currentUrl, rule))) {
+      if (!siteSettingsHasRules) {
+        setSiteLockEnabled(false);
+        return false;
+      }
+      // Only share derived values within this exact URL and settings snapshot.
+      const comparison = { hostname: normalizeHostname(currentUrl.hostname) };
+      if (Array.isArray(blockedSites) && blockedSites.some(rule => matchesBlockedSiteRule(currentUrl, rule, comparison))) {
         setSiteLockEnabled(false);
         window.location.replace('about:blank');
         return true;
       }
 
-      const shouldLock = Array.isArray(lockedSites) && lockedSites.some(rule => matchesLockedSiteRule(currentUrl, rule));
+      const shouldLock = Array.isArray(lockedSites) && lockedSites.some(rule => matchesLockedSiteRule(currentUrl, rule, comparison));
       setSiteLockEnabled(shouldLock);
     } catch (e) {
       // 설정 조회가 실패했을 때 이전 검사에서 등록한 beforeunload 잠금이 남으면
@@ -567,9 +597,10 @@ async function lunaToolsWriteTextToClipboard(text) {
     syncSiteSettingsFallback();
 
     try {
-      chrome.storage.onChanged.addListener((changes, areaName) => {
-        if (areaName !== 'sync') return;
+      lunaToolsOnSyncChange(changes => {
         if (changes.lockedSites || changes.blockedSites) {
+          if (changes.lockedSites) siteRuleParseCaches[0]?.clear();
+          if (changes.blockedSites) siteRuleParseCaches[1]?.clear();
           recheckSiteSettings();
         }
       });
@@ -634,7 +665,7 @@ async function lunaToolsWriteTextToClipboard(text) {
     }
 
     _resetPointerState() {
-      window.removeEventListener('mousemove', this.handleMouseMove, this.mouseMoveOptions);
+      if (this.isMouseDown) window.removeEventListener('mousemove', this.handleMouseMove, this.mouseMoveOptions);
       this.isMouseDown = false;
       this.didMove = false;
       this.isTrustedSequence = false;
@@ -980,22 +1011,27 @@ async function lunaToolsWriteTextToClipboard(text) {
 
         // Read only top-level query parameters. A nested URL such as
         // ?redirect=https://example.com/?page=2 must not become pagination.
-        const queryEntries = Array.from(parsedUrl.searchParams.entries());
-        for (const expectedKey of KB_NAV_CONFIG.patterns.pageQueryKeys) {
-          const queryEntry = queryEntries.find(([key]) => key.toLowerCase() === expectedKey);
-          if (!queryEntry) continue;
-
-          const [queryKey, rawPageNumber] = queryEntry;
-          if (!/^\d{1,4}$/.test(rawPageNumber)) continue;
-          const currentPage = parseInt(rawPageNumber, 10);
+        // Keep the first spelling/value per key, even if it is invalid.
+        // Keep at most three candidates and stop on the highest priority.
+        const keys = KB_NAV_CONFIG.patterns.pageQueryKeys;
+        const queryEntries = [];
+        for (const [queryKey, value] of parsedUrl.searchParams) {
+          const rank = keys.indexOf(queryKey.toLowerCase());
+          if (rank < 0 || queryEntries[rank] !== undefined) continue;
+          queryEntries[rank] = null;
+          if (!/^\d{1,4}$/.test(value)) continue;
+          const currentPage = parseInt(value, 10);
           if (currentPage < KB_NAV_CONFIG.navigation.MIN_PAGE || currentPage > KB_NAV_CONFIG.navigation.MAX_PAGE) continue;
-
-          const patternInfo = {
+          queryEntries[rank] = {
             kind: 'query',
             queryKey,
             currentPage,
-            pageWidth: /^0\d/.test(rawPageNumber) ? rawPageNumber.length : 0
+            pageWidth: /^0\d/.test(value) ? value.length : 0
           };
+          if (rank === 0) break;
+        }
+        for (const patternInfo of queryEntries) {
+          if (!patternInfo) continue;
           this.urlPatternCache.set(url, patternInfo);
           return patternInfo;
         }
@@ -1357,21 +1393,26 @@ async function lunaToolsWriteTextToClipboard(text) {
     }
   }
 
+  // The manifest injects this script in every frame. Keep the listener in
+  // its original position but build video state only when a shortcut is used.
+  let pipHandler;
+  document.addEventListener('keydown', event => {
+    if (!event.isTrusted || event.repeat || event.defaultPrevented || event.isComposing || event.altKey || event.metaKey) return;
+    if (!(event.ctrlKey && event.shiftKey && (event.code === 'KeyP' || event.key?.toUpperCase() === 'P'))) return;
+    if (lunaToolsIsProtectedInputEvent(event, { allowNonEditableControls: true })) return;
+    event.preventDefault();
+    event.stopPropagation();
+    pipHandler ??= new PictureInPictureHandler();
+    void pipHandler.toggle().catch(error => console.warn('LunaTools: PiP 전환 실패', error));
+  }, true);
+
   class PictureInPictureHandler {
     static PIP_RESTRICTED_ATTRIBUTES = ['disablePictureInPicture'];
-    static PIP_KEY = 'P';
     static PLAYBACK_START_TIMEOUT_MS = 3000;
-    static EDITABLE_TAGS = new Set(['INPUT', 'TEXTAREA', 'SELECT']);
 
     constructor() {
       this._overrideStates = new WeakMap();
       this._isToggling = false;
-      this._boundHandleKeyDown = this._handleKeyDown.bind(this);
-      this._initializeEventListeners();
-    }
-
-    _initializeEventListeners() {
-      document.addEventListener('keydown', this._boundHandleKeyDown, true);
     }
 
     _findBestVideoCandidate() {
@@ -1385,18 +1426,16 @@ async function lunaToolsWriteTextToClipboard(text) {
       );
 
       const isPlayableAndVisible = (v) => {
-        const isReady = v.readyState > 0;
+        if (!(v.readyState > 0) || !hasPlayableSource(v) ||
+            !(v.offsetHeight > 0 && v.offsetWidth > 0)) return false;
         const style = getComputedStyle(v);
-        const isVisible = v.offsetHeight > 0 && v.offsetWidth > 0 &&
-          style.visibility === 'visible' && style.display !== 'none' && style.opacity !== '0';
-        return isReady && hasPlayableSource(v) && isVisible;
+        return style.visibility === 'visible' && style.display !== 'none' && style.opacity !== '0';
       }
 
       const scoreVideo = (v) => {
-        let score = 0;
-        if (isPlayableAndVisible(v)) {
-            score += 100;
-        }
+        // Each ranking pass contains only strict candidates or only
+        // fallback candidates. The visibility bonus is constant within it.
+        let score = candidateVideos.length ? 100 : 0;
         if (!v.paused) score += 50;
         if (!v.muted) score += 20;
         const area = v.offsetWidth * v.offsetHeight;
@@ -1668,43 +1707,7 @@ async function lunaToolsWriteTextToClipboard(text) {
           this._restoreVideoState(videoElement, overrideState);
         }, { once: true });
     }
-
-    _isEditableEventTarget(target) {
-      if (!(target instanceof Element)) return false;
-
-      const editableElement = target.closest('input, textarea, select, [contenteditable], [role="textbox"]');
-      if (!editableElement) return false;
-
-      const tagName = editableElement.tagName?.toUpperCase();
-      if (PictureInPictureHandler.EDITABLE_TAGS.has(tagName)) return true;
-      if (editableElement.getAttribute('role') === 'textbox') return true;
-
-      const contentEditableValue = editableElement.getAttribute('contenteditable');
-      return editableElement.isContentEditable ||
-        (contentEditableValue !== null && contentEditableValue.toLowerCase() !== 'false');
-    }
-
-    _handleKeyDown(event) {
-      if (!event.isTrusted || event.repeat || event.defaultPrevented || event.isComposing || event.altKey || event.metaKey) return;
-      if (!(event.ctrlKey && event.shiftKey &&
-          (event.code === 'KeyP' || event.key?.toUpperCase() === PictureInPictureHandler.PIP_KEY))) {
-        return;
-      }
-      if (lunaToolsIsProtectedInputEvent(event, { allowNonEditableControls: true })) {
-        return;
-      }
-      event.preventDefault();
-      event.stopPropagation();
-      void this.toggle().catch(error => console.warn('LunaTools: PiP 전환 실패', error));
-    }
-
-    destroy() {
-      document.removeEventListener('keydown', this._boundHandleKeyDown, true);
-    }
   }
-
-  new PictureInPictureHandler();
-
 
   function initializeTextConverter() {
     'use strict';
@@ -2095,9 +2098,7 @@ async function lunaToolsWriteTextToClipboard(text) {
     };
 
     const AppState = {
-        exchangeRateCache: new Map(),
         exchangeRateRequests: new Map(),
-        exchangeRateStorageListenerRegistered: false,
         lastMouseX: 0,
         lastMouseY: 0,
         currentPopupElement: null,
@@ -4254,12 +4255,6 @@ async function lunaToolsWriteTextToClipboard(text) {
             }
             return { rate, date, timestamp, sourceType };
         },
-        _cacheRateResult: function(cacheKey, candidate, sourceType = 'table') {
-            const normalized = ApiService._normalizeCachedResult(candidate, sourceType);
-            if (!normalized) return null;
-            AppState.exchangeRateCache.set(cacheKey, normalized);
-            return normalized;
-        },
         _formatRateResult: function(cached, { refreshing = false } = {}) {
             const stale = !ApiService._isFreshTimestamp(cached.timestamp);
             return {
@@ -4317,8 +4312,6 @@ async function lunaToolsWriteTextToClipboard(text) {
                     throw new Error(UI_STRINGS.ERROR_FETCH_RATE_API_PROCESSING('Invalid or incomplete exchange-rate table from background.'));
                 }
 
-                // 서비스 워커가 영구 저장 또는 메모리 보관을 담당하므로 이 문서의 캐시만 비웁니다.
-                AppState.exchangeRateCache.clear();
                 return table;
             }).finally(() => {
                 AppState.exchangeRateRequests.delete(refreshKey);
@@ -4347,8 +4340,7 @@ async function lunaToolsWriteTextToClipboard(text) {
                 throw new Error(UI_STRINGS.ERROR_FETCH_RATE_API_PROCESSING('Invalid or incomplete data from background.'));
             }
 
-            const cacheKey = `${fromCurrency}_${toCurrency}`;
-            const cached = ApiService._cacheRateResult(cacheKey, {
+            const cached = ApiService._normalizeCachedResult({
                 rate: response.data.rate,
                 date: response.data.date,
                 timestamp: response.data.timestamp ?? Date.now()
@@ -4366,7 +4358,6 @@ async function lunaToolsWriteTextToClipboard(text) {
             };
         },
         _loadRateFromStorageOrBackground: async function(fromCurrency, toCurrency) {
-            const cacheKey = `${fromCurrency}_${toCurrency}`;
             const legacyCacheKey = `rate_${fromCurrency}_${toCurrency}`;
             let stored = null;
 
@@ -4384,7 +4375,7 @@ async function lunaToolsWriteTextToClipboard(text) {
             if (table) {
                 const rate = ApiService._calculateRateFromTable(table, fromCurrency, toCurrency);
                 if (rate !== null) {
-                    const cached = ApiService._cacheRateResult(cacheKey, {
+                    const cached = ApiService._normalizeCachedResult({
                         rate,
                         date: table.date,
                         timestamp: table.timestamp
@@ -4399,7 +4390,6 @@ async function lunaToolsWriteTextToClipboard(text) {
             // 15.4 이하 버전의 통화쌍 캐시가 있으면 업데이트 직후에도 즉시 표시합니다.
             const legacyCached = ApiService._normalizeCachedResult(stored?.[legacyCacheKey], 'legacy');
             if (legacyCached) {
-                AppState.exchangeRateCache.set(cacheKey, legacyCached);
                 const result = ApiService._formatRateResult(legacyCached, { refreshing: true });
                 ApiService._refreshExchangeRateTableSilently();
                 return result;
@@ -4443,15 +4433,6 @@ async function lunaToolsWriteTextToClipboard(text) {
                 });
             AppState.exchangeRateRequests.set(cacheKey, request);
             return request;
-        },
-        initializeStorageListener: function() {
-            if (AppState.exchangeRateStorageListenerRegistered || !chrome.storage?.onChanged) return;
-            chrome.storage.onChanged.addListener((changes, areaName) => {
-                if (areaName === 'local' && changes[Config.EXCHANGE_RATE_STORAGE_KEY]) {
-                    AppState.exchangeRateCache.clear();
-                }
-            });
-            AppState.exchangeRateStorageListenerRegistered = true;
         }
     };
 
@@ -4758,6 +4739,7 @@ async function lunaToolsWriteTextToClipboard(text) {
                 if (AppState.popupLifecycleCleanup === cleanup) AppState.popupLifecycleCleanup = null;
                 if (AppState.popupDragCleanup === cleanupDrag) AppState.popupDragCleanup = null;
                 if (AppState.currentPopupElement === popup) {
+                    window.removeEventListener('scroll', onPopupScroll, true);
                     clearTimeout(AppState.closePopupTimeout);
                     AppState.closePopupTimeout = null;
                     AppState.popupDisplayGeneration += 1;
@@ -4852,6 +4834,7 @@ async function lunaToolsWriteTextToClipboard(text) {
             AppState.conversionGeneration += 1;
             AppState.popupDisplayGeneration += 1;
             if (AppState.currentPopupElement) {
+                window.removeEventListener('scroll', onPopupScroll, true);
                 AppState.popupDragCleanup?.();
                 // 닫기 애니메이션 중에도 아래 페이지의 클릭/휠/포커스를 즉시 허용합니다.
                 AppState.currentPopupElement.inert = true;
@@ -4939,8 +4922,7 @@ async function lunaToolsWriteTextToClipboard(text) {
                 } else { const plainTextDiv = document.createElement('div'); plainTextDiv.textContent = String(msgData); textContentDiv.appendChild(plainTextDiv); itemDiv.appendChild(textContentDiv); }
                 fragment.appendChild(itemDiv);
             });
-            while (AppState.popupContentContainer.firstChild) AppState.popupContentContainer.removeChild(AppState.popupContentContainer.firstChild);
-            AppState.popupContentContainer.appendChild(fragment);
+            AppState.popupContentContainer.replaceChildren(fragment);
             AppState.currentPopupElement.classList.remove(UI_STRINGS.POPUP_DEFAULT_CLASS, UI_STRINGS.POPUP_ERROR_CLASS, UI_STRINGS.POPUP_LOADING_CLASS);
             if (isErrorState) AppState.currentPopupElement.classList.add(UI_STRINGS.POPUP_ERROR_CLASS);
             else if (isLoadingState) AppState.currentPopupElement.classList.add(UI_STRINGS.POPUP_LOADING_CLASS);
@@ -4966,6 +4948,7 @@ async function lunaToolsWriteTextToClipboard(text) {
                 const { top, left } = PopupUI.calculatePosition(AppState.currentPopupElement);
                 AppState.currentPopupElement.style.top = `${top}px`; AppState.currentPopupElement.style.left = `${left}px`;
                 AppState.currentPopupElement.style.visibility = 'visible'; AppState.currentPopupElement.classList.add(UI_STRINGS.POPUP_VISIBLE_CLASS);
+                window.addEventListener('scroll', onPopupScroll, { capture: true, passive: true });
             });
         },
         addGlobalStyle: function(css) {
@@ -5041,15 +5024,6 @@ async function lunaToolsWriteTextToClipboard(text) {
             document.addEventListener('visibilitychange', () => {
                 if (document.visibilityState === 'hidden') PopupUI.close();
             }, true);
-            window.addEventListener('scroll', (event) => {
-                const popup = AppState.currentPopupElement;
-                if (!popup || popup.style.display === 'none' || !popup.classList.contains(UI_STRINGS.POPUP_VISIBLE_CLASS)) return;
-                // The capture listener also receives the popup's own result
-                // scrolling. Keep long results readable and close only when
-                // the surrounding page moves away from the selection.
-                if (event.target instanceof Node && popup.contains(event.target)) return;
-                PopupUI.close();
-            }, true);
             const isPopupVisible = () => AppState.currentPopupElement && AppState.currentPopupElement.style.display !== 'none' && AppState.currentPopupElement.classList.contains(UI_STRINGS.POPUP_VISIBLE_CLASS);
             const resizePopup = Utils.debounce(() => {
                 if (!isPopupVisible()) return;
@@ -5061,8 +5035,16 @@ async function lunaToolsWriteTextToClipboard(text) {
         }
     };
 
+    // Capture only while showing the result. Scrolling inside long results
+    // must leave the popup open, including during loading -> result updates.
+    function onPopupScroll(event) {
+        const popup = AppState.currentPopupElement;
+        if (!popup || popup.style.display === 'none' || !popup.classList.contains(UI_STRINGS.POPUP_VISIBLE_CLASS)) return;
+        if (event.target instanceof Node && popup.contains(event.target)) return;
+        PopupUI.close();
+    }
+
     function textConverterMain() {
-        ApiService.initializeStorageListener();
         PopupUI.injectStyles();
         EventHandlers.initEventListeners();
     }
@@ -5086,75 +5068,64 @@ async function lunaToolsWriteTextToClipboard(text) {
   }
   document.addEventListener('keydown', startTextConverter);
 
-  (() => {
-    'use strict';
+  let rotator;
+  document.addEventListener('keydown', event => {
+    if (!event.isTrusted || event.repeat || event.defaultPrevented || event.isComposing || event.metaKey ||
+        event.code !== 'KeyR' || !event.ctrlKey || !event.shiftKey || !event.altKey ||
+        lunaToolsIsProtectedInputEvent(event, { allowNonEditableControls: true })) return;
+    rotator ??= createVideoRotator();
+    rotator.rotate(event);
+  }, true);
 
+  function createVideoRotator() {
     class VideoRotator {
         static #CONFIG = {
             ROTATION_STEPS: 4,
-            ROTATION_ANGLE_DEGREES: 90,
-            SHORTCUT_KEY: 'KeyR',
-            EDITABLE_TAGS: new Set(['INPUT', 'TEXTAREA', 'SELECT']),
+            ROTATION_ANGLE_DEGREES: 90
         };
 
         #rotationState = new WeakMap();
         #rotationTarget = null;
 
-        constructor() {
-            document.addEventListener('keydown', this.#handleKeyDown.bind(this), true);
-        }
-
-        #isShortcutPressed(e) {
-            return e.code === VideoRotator.#CONFIG.SHORTCUT_KEY && e.ctrlKey && e.shiftKey && e.altKey;
-        }
-
-        #isTargetEditable(target) {
-            if (!(target instanceof Element)) return false;
-            const editableElement = target.closest('input, textarea, select, [contenteditable]');
-            return Boolean(editableElement && (
-                VideoRotator.#CONFIG.EDITABLE_TAGS.has(editableElement.tagName) ||
-                editableElement.isContentEditable ||
-                editableElement.getAttribute('contenteditable') === ''
-            ));
-        }
-
-        #isVideoVisible(video) {
-            if (!(video instanceof HTMLVideoElement)) return false;
+        #visibleRect(video) {
+            if (!(video instanceof HTMLVideoElement)) return null;
             const style = window.getComputedStyle(video);
-            if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+            if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return null;
             const rect = video.getBoundingClientRect();
-            return rect.width > 0 && rect.height > 0;
+            return rect.width > 0 && rect.height > 0 ? rect : null;
         }
 
-        #isVideoInViewport(video) {
-            const rect = video.getBoundingClientRect();
+        #isVideoInViewport(rect) {
             return rect.bottom > 0 && rect.right > 0 && rect.top < window.innerHeight && rect.left < window.innerWidth;
         }
 
-        #scoreVideo(video) {
-            const rect = video.getBoundingClientRect();
+        #scoreVideo({ video, rect }) {
             let score = 0;
             if (video.matches(':hover')) score += 1000;
             if (!video.paused && !video.ended) score += 500;
-            if (rect.bottom > 0 && rect.right > 0 && rect.top < window.innerHeight && rect.left < window.innerWidth) score += 200;
+            if (this.#isVideoInViewport(rect)) score += 200;
             if (video.readyState > 0 || video.currentSrc) score += 100;
             score += Math.min(rect.width * rect.height, 1_000_000) / 10_000;
             return score;
         }
 
         #findPrioritizedVideo() {
-            const videos = lunaToolsFindElementsAcrossShadowRoots('video')
-                .filter(video => this.#isVideoVisible(video));
-            if (videos.length === 0) return null;
-
-            // Rotation changes the rectangle used for ranking. Keep the target
-            // for the rest of its rotation cycle unless another video is hovered.
+            // Reuse each measurement during this synchronous shortcut only.
+            // A subsequent rotation, scroll or resize needs fresh rectangles.
+            const candidates = [];
             const target = this.#rotationTarget?.deref();
-            if (target && videos.includes(target) && this.#isVideoInViewport(target) &&
-                !videos.some(video => video !== target && video.matches(':hover'))) {
+            let targetRect;
+            for (const video of lunaToolsFindElementsAcrossShadowRoots('video')) {
+                const rect = this.#visibleRect(video);
+                if (!rect) continue;
+                if (video === target) targetRect = rect;
+                candidates.push({ video, rect });
+            }
+            if (targetRect && this.#isVideoInViewport(targetRect) &&
+                !candidates.some(({ video }) => video !== target && video.matches(':hover'))) {
                 return target;
             }
-            return lunaToolsHighestScore(videos, video => this.#scoreVideo(video));
+            return lunaToolsHighestScore(candidates, candidate => this.#scoreVideo(candidate))?.video ?? null;
         }
 
         #calculateTransform(step, video) {
@@ -5270,10 +5241,7 @@ async function lunaToolsWriteTextToClipboard(text) {
             this.#observeRotationStyle(video, state);
         }
 
-        #handleKeyDown(event) {
-            if (!event.isTrusted || event.repeat || event.defaultPrevented || event.isComposing || event.metaKey || !this.#isShortcutPressed(event) || lunaToolsIsProtectedInputEvent(event, { allowNonEditableControls: true })) {
-                return;
-            }
+        rotate(event) {
             const targetVideo = this.#findPrioritizedVideo();
             if (targetVideo) {
                 event.preventDefault();
@@ -5283,8 +5251,6 @@ async function lunaToolsWriteTextToClipboard(text) {
         }
     }
 
-    new VideoRotator();
-
-  })();
-  
+    return new VideoRotator();
+  }
 })();

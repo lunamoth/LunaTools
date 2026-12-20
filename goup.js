@@ -1,9 +1,18 @@
-(function () {
+(function installUpShortcut(createHandler) {
     'use strict';
 
-    if (window.self !== window.top) {
-        return;
-    }
+    if (window.self !== window.top) return;
+
+    // Capture the listener at document_start as before. Pages that never
+    // use Alt+Up need no suffix tables, strategy array or navigation classes.
+    let handle;
+    window.addEventListener('keydown', e => {
+        if (e.key !== 'ArrowUp' || e.repeat || !e.altKey || e.shiftKey || e.metaKey) return;
+        handle ??= createHandler();
+        handle(e);
+    }, { passive: false, capture: true });
+})(function createUpHandler() {
+    'use strict';
 
     const OriginalURL = URL;
     const originalLocation = window.location;
@@ -21,7 +30,6 @@
         ]),
         ALLOWED_PROTOCOLS: new Set(['http:', 'https:']),
         MIN_SEGMENTS: 2,
-        KEYS: { UP: 'ArrowUp' },
         
         EDITOR_SELECTOR: '.monaco-editor, .codemirror, .ace_editor, .notion-page-content, .prosemirror, .kix-appview-editor, .docs-gm, [class*="Editor"], [class*="editor"]',
         
@@ -263,34 +271,14 @@
         }
     }
 
-    class App {
-        constructor() {
-            this.nav = new Navigator();
-            this.handle = this.handle.bind(this);
-            Object.freeze(this);
+    const nav = new Navigator();
+    return e => {
+        if (!CONFIG.ALLOWED_PROTOCOLS.has(originalLocation.protocol)) return;
+        if (!InputValidator.check(e)) return;
+        const success = e.ctrlKey ? nav.root() : nav.up();
+        if (success) {
+            e.preventDefault();
+            e.stopImmediatePropagation();
         }
-
-        handle(e) {
-            if (e.key !== CONFIG.KEYS.UP) return;
-            if (e.repeat) return;
-            if (!e.altKey || e.shiftKey || e.metaKey) return;
-            
-            if (!CONFIG.ALLOWED_PROTOCOLS.has(originalLocation.protocol)) return;
-
-            if (!InputValidator.check(e)) return;
-
-            const success = e.ctrlKey ? this.nav.root() : this.nav.up();
-
-            if (success) {
-                e.preventDefault();
-                e.stopImmediatePropagation();
-            }
-        }
-
-        init() {
-            window.addEventListener('keydown', this.handle, { passive: false, capture: true });
-        }
-    }
-
-    new App().init();
-})();
+    };
+});

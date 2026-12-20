@@ -1,13 +1,26 @@
-(function() {
+(function installVolumeShortcut(createToggle) {
     'use strict';
 
-    if (window.self !== window.top) {
-        return;
-    }
+    if (window.self !== window.top) return;
+
+    // Preserve listener order and user activation. Build the classes and
+    // configuration synchronously on the first accepted shortcut.
+    let toggle;
+    window.addEventListener('keydown', e => {
+        if (!e.isTrusted || e.repeat || e.defaultPrevented || e.isComposing || e.ctrlKey || e.shiftKey || e.metaKey) return;
+        if (!e.altKey || (e.code !== 'KeyV' && e.key?.toLowerCase() !== 'v') ||
+            lunaToolsIsProtectedInputEvent(e, { allowNonEditableControls: true })) return;
+
+        e.preventDefault();
+        e.stopPropagation();
+        toggle ??= createToggle();
+        void toggle();
+    });
+})(function createVolumeToggle() {
+    'use strict';
 
     const CONFIG = {
         VOLUME_MULTIPLIER: 3.0,
-        ACTIVATION_KEY: 'v',
         CONTEXT_RESUME_TIMEOUT_MS: 2000,
         DEBOUNCE_DELAY: 200,
         MAX_PENDING_NODE_COUNT: 500,
@@ -64,7 +77,7 @@
                     performance.now() - sliceStartedAt >= CONFIG.MAX_SCAN_SLICE_MS) {
                     // A microtask alone does not let input/rendering run. Yield
                     // to a new task even when one added subtree is very large.
-                    await new Promise(resolve => setTimeout(resolve, 0));
+                    await lunaToolsYieldScan();
                     if (isCancelled()) return false;
                     if (!root.isConnected) break;
                     // A detached TreeWalker cursor loses all later siblings.
@@ -81,7 +94,7 @@
             // Many separate leaf roots must obey the same budget as a subtree.
             if (sliceElements >= CONFIG.MAX_SCAN_SLICE_ELEMENTS ||
                 performance.now() - sliceStartedAt >= CONFIG.MAX_SCAN_SLICE_MS) {
-                await new Promise(resolve => setTimeout(resolve, 0));
+                await lunaToolsYieldScan();
                 if (isCancelled()) return false;
                 sliceElements = 0;
                 sliceStartedAt = performance.now();
@@ -857,10 +870,6 @@
             }
         }
 
-        init() {
-            window.addEventListener('keydown', this.#handleKeyDown.bind(this));
-        }
-
         async #toggleActivation() {
             // 비동기 전환 중의 추가 입력도 버리지 않고 마지막 요청 상태를 보존합니다.
             this.#requestedActivation = !this.#requestedActivation;
@@ -930,14 +939,9 @@
                 (contentEditableValue !== null && contentEditableValue.toLowerCase() !== 'false');
         }
 
-        #handleKeyDown(e) {
-            if (!e.isTrusted || e.repeat || e.defaultPrevented || e.isComposing || e.ctrlKey || e.shiftKey || e.metaKey) return;
-            if (!e.altKey || (e.code !== 'KeyV' && e.key?.toLowerCase() !== CONFIG.ACTIVATION_KEY) ||
-                lunaToolsIsProtectedInputEvent(e, { allowNonEditableControls: true })) return;
-
-            e.preventDefault();
-            e.stopPropagation();
-            this.#toggleActivation();
+        static createToggle() {
+            const instance = new SoundBooster();
+            return instance.#toggleActivation.bind(instance);
         }
 
         #setupDOMObserver() {
@@ -1002,6 +1006,5 @@
         }
     }
 
-    new SoundBooster().init();
-
-})();
+    return SoundBooster.createToggle();
+});

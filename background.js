@@ -983,23 +983,16 @@ class TabManager {
     this.urlCache.delete(tabId);
     if (cachedInfo) this._removeTabIdFromWindowLookup(tabId, cachedInfo.windowId);
 
-    const urlKeysToClean = new Set();
-    if (urlInstanceOrString) {
-      urlKeysToClean.add((urlInstanceOrString instanceof URL) ? urlInstanceOrString.href : String(urlInstanceOrString));
-    }
-    if (cachedInfo?.url?.href) {
-      urlKeysToClean.add(cachedInfo.url.href);
-    }
-
-    if (urlKeysToClean.size > 0) {
-      urlKeysToClean.forEach(urlKey => this._removeTabIdFromReverseLookup(tabId, urlKey));
-      return;
-    }
-
-    // Defensive cleanup for rare navigation/replacement races where the caller no longer knows the cached URL.
-    for (const urlKey of this.reverseUrlLookup.keys()) {
-      this._removeTabIdFromReverseLookup(tabId, urlKey);
-    }
+    // At most two keys are possible. A window close normally supplies
+    // exactly the URL already in the cache.
+    const suppliedKey = urlInstanceOrString instanceof URL
+      ? urlInstanceOrString.href : (urlInstanceOrString ? String(urlInstanceOrString) : null);
+    const cachedKey = cachedInfo?.url?.href;
+    // Both indexes are populated and cleared together, without an await.
+    // onRemoved can finish before tabs.remove() resolves. A second removal
+    // without either key has nothing left to delete, even in a large window.
+    if (suppliedKey !== null) this._removeTabIdFromReverseLookup(tabId, suppliedKey);
+    if (cachedKey && cachedKey !== suppliedKey) this._removeTabIdFromReverseLookup(tabId, cachedKey);
   }
 
   _removeTabIdFromReverseLookup(tabId, urlKey) {
@@ -1082,7 +1075,6 @@ class TabManager {
         console.warn('LunaTools: 분할 보기(Split View)를 유지하기 위해 이 창의 탭 정렬을 건너뜁니다.');
         return;
       }
-      const pinnedTabs = allTabsInWindow.filter(tab => tab.pinned);
       const unpinnedTabs = allTabsInWindow.filter(tab => !tab.pinned);
 
       if (unpinnedTabs.length <= 1) {
@@ -1099,8 +1091,9 @@ class TabManager {
         // 탭 조회 결과의 현재 URL을 우선합니다. 탭 갱신 이벤트 처리보다
         // 사용자가 정렬을 먼저 요청할 수 있으므로, 기존 캐시가 있더라도
         // 이전 주소를 정렬 키로 사용해서는 안 됩니다.
-        const parsedUrl = this._tryParseUrl(this._getTabUrlString(tab));
         const cachedInfo = this.urlCache.get(tab.id);
+        const liveUrl = this._getTabUrlString(tab);
+        const parsedUrl = cachedInfo?.url.href === liveUrl ? cachedInfo.url : this._tryParseUrl(liveUrl);
         if (!parsedUrl) {
           if (cachedInfo) this._removeUrlFromCache(tab.id, cachedInfo.url);
         } else if (!cachedInfo || cachedInfo.url.href !== parsedUrl.href || cachedInfo.windowId !== tab.windowId) {
@@ -1147,9 +1140,16 @@ class TabManager {
         return;
       }
 
-      sortableUnits.sort((a, b) =>
-        this._compareTabUrls(a.parsedUrl, b.parsedUrl) || a.originalOrder - b.originalOrder
-      );
+      // Read URL components once per unit. Avoid constructing path keys for
+      // hosts which never tie, and keep locale and stable ordering unchanged.
+      for (const unit of sortableUnits) unit.sortHost = unit.parsedUrl.hostname;
+      sortableUnits.sort((a, b) => {
+        const hostCompare = a.sortHost.localeCompare(b.sortHost);
+        if (hostCompare !== 0) return hostCompare;
+        a.sortPath ??= a.parsedUrl.pathname + a.parsedUrl.search + a.parsedUrl.hash;
+        b.sortPath ??= b.parsedUrl.pathname + b.parsedUrl.search + b.parsedUrl.hash;
+        return a.sortPath.localeCompare(b.sortPath) || a.originalOrder - b.originalOrder;
+      });
 
       // URL을 확인할 수 없는 chrome:// 등의 탭/그룹은 현재 슬롯에 고정하고,
       // 정렬 가능한 단위끼리만 자리를 바꿉니다.
@@ -1157,12 +1157,11 @@ class TabManager {
       const sortedUnits = sortUnits.map(unit =>
         unit.parsedUrl ? sortableUnits[nextSortableUnitIndex++] : unit
       );
-      const getUnitKey = unit => `${unit.type}:${unit.id}`;
-      if (sortedUnits.every((unit, index) => getUnitKey(unit) === getUnitKey(sortUnits[index]))) {
+      if (sortedUnits.every((unit, index) => unit === sortUnits[index])) {
         return;
       }
 
-      let targetIndex = pinnedTabs.length;
+      let targetIndex = allTabsInWindow.length - unpinnedTabs.length;
       for (const unit of sortedUnits) {
         // Omitting the destination keeps this a same-window reorder even if a
         // user moves the tab or group after the last read but before dispatch.
@@ -1186,23 +1185,6 @@ class TabManager {
     } catch (error) {
       // 오류 처리는 기존과 동일하게 유지
     }
-  }
-
-  _compareTabUrls(urlA, urlB) {
-    if (!urlA && !urlB) return 0;
-    if (!urlA) return 1;
-    if (!urlB) return -1;
-  
-    // 먼저 전체 호스트 이름(서브도메인 포함)을 기준으로 비교합니다.
-    const hostCompare = urlA.hostname.localeCompare(urlB.hostname);
-    if (hostCompare !== 0) {
-      return hostCompare;
-    }
-  
-    // 호스트 이름이 같다면, 나머지 전체 경로를 기준으로 비교합니다.
-    const pathA = urlA.pathname + urlA.search + urlA.hash;
-    const pathB = urlB.pathname + urlB.search + urlB.hash;
-    return pathA.localeCompare(pathB);
   }
 
   async checkForDuplicateAndFocusExisting(tab, { currentBecameDuplicate = false, parsedLiveUrl = null } = {}) {
@@ -1244,13 +1226,17 @@ class TabManager {
     if (!this._isValidTabForProcessing(liveTab)) return null;
 
     const cachedInfo = this.urlCache.get(liveTab.id);
+    const urlString = this._getTabUrlString(liveTab);
+    // Always use the latest tabs.get() result for deletion decisions. Only
+    // reuse the derived URL and indexes if both live values still match.
+    if (cachedInfo && cachedInfo.windowId === liveTab.windowId && cachedInfo.url.href === urlString) {
+      return cachedInfo.url;
+    }
     if (cachedInfo?.url) {
       this._removeUrlFromCache(liveTab.id, cachedInfo.url);
-    } else {
-      this._removeUrlFromCache(liveTab.id);
     }
 
-    const liveUrl = this._tryParseUrl(this._getTabUrlString(liveTab));
+    const liveUrl = this._tryParseUrl(urlString);
     if (liveUrl) {
       this._addUrlToCache(liveTab.id, liveUrl, liveTab.windowId);
     }
@@ -1486,7 +1472,30 @@ class TabManager {
       }
       referencedTabs.set(tabId, previousUrl || confirmedDuplicateUrl);
     }
-    const tabsByWindow = new Map();
+    // Each tabs.query() gives one immutable snapshot for verification. Index it
+    // once, and replace both indexes together whenever a live read disagrees.
+    // The live tabs.get() checks below are still mandatory for every reference.
+    const snapshots = new Map();
+    const refreshSnapshot = async windowId => {
+      const tabs = await chrome.tabs.query({ windowId });
+      const byId = new Map();
+      const committedByUrl = new Map();
+      for (const tab of tabs) {
+        const url = this._tryParseUrl(this._getTabUrlString(tab));
+        const pending = this._hasPendingTabNavigation(tab);
+        byId.set(tab.id, { tab, url, pending });
+        if (!url || pending) continue;
+        let bucket = committedByUrl.get(url.href);
+        if (!bucket) {
+          bucket = [];
+          committedByUrl.set(url.href, bucket);
+        }
+        bucket.push(tab);
+      }
+      const snapshot = { byId, committedByUrl };
+      snapshots.set(windowId, snapshot);
+      return snapshot;
+    };
     for (const [windowId, referencedTabs] of referencesByWindow) {
       // Await the common cleaner, including a navigation event already in
       // flight. No restoration exemption or protection state is involved.
@@ -1502,13 +1511,13 @@ class TabManager {
         const confirmedUrl = referencedTabs.get(tab.id);
         if (referencedTabs.has(tab.id) && url && (!confirmedUrl || confirmedUrl === url.href) &&
             !this._hasPendingTabNavigation(tab) && !tabsByUrl.has(url.href)) {
-          tabsByUrl.set(url.href, tab);
+          tabsByUrl.set(url.href, { tab, url });
         }
       }
-      for (const tab of tabsByUrl.values()) {
-        await this.checkForDuplicateAndFocusExisting(tab);
+      for (const { tab, url } of tabsByUrl.values()) {
+        await this.checkForDuplicateAndFocusExisting(tab, { parsedLiveUrl: url });
       }
-      tabsByWindow.set(windowId, await chrome.tabs.query({ windowId }));
+      await refreshSnapshot(windowId);
     }
 
     const resolved = [];
@@ -1526,15 +1535,15 @@ class TabManager {
           throw new Error('복원된 탭이 누락되어 확인하지 못했습니다.');
         }
         liveUrl = this._tryParseUrl(this._getTabUrlString(liveTab));
-        let windowTabs = tabsByWindow.get(reference.windowId) || [];
-        if (!windowTabs.some(tab => tab.id === liveTab.id &&
-            this._tryParseUrl(this._getTabUrlString(tab))?.href === liveUrl?.href &&
-            this._hasPendingTabNavigation(tab) === this._hasPendingTabNavigation(liveTab))) {
+        let snapshot = snapshots.get(reference.windowId);
+        const entry = snapshot.byId.get(liveTab.id);
+        if (!entry || entry.url?.href !== liveUrl?.href ||
+            entry.pending !== this._hasPendingTabNavigation(liveTab)) {
           // Navigation may continue while verification reads other tabs.
-          windowTabs = await chrome.tabs.query({ windowId: reference.windowId });
-          tabsByWindow.set(reference.windowId, windowTabs);
-          liveTab = windowTabs.find(tab => tab.id === reference.tabId);
-          liveUrl = this._tryParseUrl(this._getTabUrlString(liveTab));
+          snapshot = await refreshSnapshot(reference.windowId);
+          const refreshed = snapshot.byId.get(reference.tabId);
+          liveTab = refreshed?.tab;
+          liveUrl = refreshed?.url;
         }
         pendingNavigation = this._hasPendingTabNavigation(liveTab);
         // Duplicate closure only proves that the survivor carried that
@@ -1548,9 +1557,7 @@ class TabManager {
 
         // A pending navigation may still redirect to a different URL.
         if (pendingNavigation) break;
-        const duplicates = windowTabs.filter(tab =>
-          !this._hasPendingTabNavigation(tab) &&
-          this._tryParseUrl(this._getTabUrlString(tab))?.href === liveUrl.href);
+        const duplicates = snapshot.committedByUrl.get(liveUrl.href) || [];
         if (duplicates.length === 1) break;
         if (attempt > 0 || duplicates.length === 0) {
           throw new Error('같은 창의 중복 탭 정리가 완료되지 않았습니다.');
@@ -1560,8 +1567,8 @@ class TabManager {
         // onUpdated event is still being handled. Refresh the candidates and
         // rerun the same cleaner once before treating the restore as failed.
         for (const tab of duplicates) this._refreshTabCacheFromLiveTab(tab);
-        await this.checkForDuplicateAndFocusExisting(liveTab);
-        tabsByWindow.set(reference.windowId, await chrome.tabs.query({ windowId: reference.windowId }));
+        await this.checkForDuplicateAndFocusExisting(liveTab, { parsedLiveUrl: liveUrl });
+        await refreshSnapshot(reference.windowId);
       }
       resolved.push({ requestedTabId: reference.tabId, tabId: liveTab.id,
         windowId: liveTab.windowId, url: liveUrl.href, pendingNavigation });

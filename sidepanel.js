@@ -701,7 +701,7 @@ document.addEventListener('DOMContentLoaded', function() {
             return labels.every(label => HOSTNAME_LABEL_REGEX.test(label));
         };
 
-        const normalizeUrlForOpening = (rawUrl) => {
+        const normalizeUrlForOpening = (rawUrl, listState = null) => {
             if (typeof rawUrl !== 'string') return null;
             const trimmed = rawUrl.trim();
             if (!trimmed || trimmed.length > CONFIG.MAX_URL_LENGTH || URL_CONTROL_CHARACTER_REGEX.test(trimmed)) return null;
@@ -709,10 +709,10 @@ document.addEventListener('DOMContentLoaded', function() {
             if (/^[\\/]/.test(trimmed)) return null;
 
             const hasOpenableScheme = /^https?:\/\//i.test(trimmed);
-            const protocolMatch = trimmed.match(/^([a-z][a-z0-9+.-]*):/i);
+            const protocolMatch = !hasOpenableScheme && trimmed.match(/^([a-z][a-z0-9+.-]*):/i);
 
             // Bare host:port values are accepted, but explicit unsafe schemes are rejected.
-            if (protocolMatch && !hasOpenableScheme) {
+            if (protocolMatch) {
                 const candidateScheme = protocolMatch[1].toLowerCase();
                 const valueAfterColon = trimmed.slice(protocolMatch[0].length);
                 const looksLikeBareHostWithPort =
@@ -723,13 +723,40 @@ document.addEventListener('DOMContentLoaded', function() {
             const candidate = hasOpenableScheme ? trimmed : `https://${trimmed}`;
             try {
                 const parsed = new URL(candidate);
-                if (!OPENABLE_URL_PROTOCOLS.has(parsed.protocol) || !isValidOpenableHostname(parsed.hostname)) return null;
+                if (!OPENABLE_URL_PROTOCOLS.has(parsed.protocol)) return null;
+                const hostname = parsed.hostname;
+                if (hostname !== listState?.validHost) {
+                    if (!isValidOpenableHostname(hostname)) return null;
+                    if (listState) listState.validHost = hostname;
+                }
                 if (parsed.href.length > CONFIG.MAX_URL_LENGTH) return null;
                 if (parsed.username || parsed.password) return null;
                 return parsed.href;
             } catch (_) {
                 return null;
             }
+        };
+
+        // One bounded cache per list operation. Only exact trimmed input
+        // shares a result. Duplicate counting still uses the canonical URL.
+        const createListUrlNormalizer = () => {
+            const state = { validHost: null };
+            let cache = new Map();
+            let misses = 0;
+            return trimmed => {
+                if (!cache) return normalizeUrlForOpening(trimmed, state);
+                if (!trimmed || trimmed.length > CONFIG.MAX_URL_LENGTH) return null;
+                const cached = cache.get(trimmed);
+                if (cached !== undefined) {
+                    misses = 0;
+                    return cached;
+                }
+                const normalized = normalizeUrlForOpening(trimmed, state);
+                // Stop hashing whole lines on long, mostly distinct lists.
+                if (++misses > 256) cache = null;
+                else if (cache.size < 256) cache.set(trimmed, normalized);
+                return normalized;
+            };
         };
 
         const getTabNavigationUrlForImport = (tab) => {
@@ -866,6 +893,7 @@ document.addEventListener('DOMContentLoaded', function() {
             const urls = [];
             const stats = { invalid: 0, tooLong: 0, duplicate: 0, overLimit: 0 };
             const shouldSort = Boolean(UI.sortUrlsBeforeRunCheckbox?.checked);
+            const normalizeLine = createListUrlNormalizer();
             const seenUrls = UI.removeDuplicatesCheckbox?.checked ? new Set() : null;
             const collator = shouldSort ? new Intl.Collator(undefined, { sensitivity: 'base' }) : null;
             const compareEntries = (a, b) => collator.compare(a.url, b.url) || a.order - b.order;
@@ -884,7 +912,7 @@ document.addEventListener('DOMContentLoaded', function() {
                     return;
                 }
 
-                const normalizedUrl = normalizeUrlForOpening(trimmed);
+                const normalizedUrl = normalizeLine(trimmed);
                 if (!normalizedUrl) {
                     stats.invalid += 1;
                     return;
@@ -950,6 +978,7 @@ document.addEventListener('DOMContentLoaded', function() {
             clearTimeout(urlDisplayCountCache?.timerId);
             const scan = { text, removeDuplicates, count: 0, hasText: false, pending: true, timerId: null };
             urlDisplayCountCache = scan;
+            const normalizeLine = createListUrlNormalizer();
             const seenUrls = removeDuplicates ? new Set() : null;
             let start = 0;
             const processChunk = () => {
@@ -962,7 +991,7 @@ document.addEventListener('DOMContentLoaded', function() {
                     const trimmed = text.slice(start, end < 0 ? text.length : end).trim();
                     if (trimmed) {
                         scan.hasText = true;
-                        const normalizedUrl = normalizeUrlForOpening(trimmed);
+                        const normalizedUrl = normalizeLine(trimmed);
                         if (normalizedUrl && (!seenUrls || !seenUrls.has(normalizedUrl))) {
                             seenUrls?.add(normalizedUrl);
                             scan.count += 1;
@@ -2867,6 +2896,7 @@ document.addEventListener('DOMContentLoaded', function() {
 
         const normalizeImportedUrlListText = async (urlsText, isCancelled = () => false) => {
             const normalizedUrls = [];
+            const normalizeLine = createListUrlNormalizer();
             const seenUrls = new Set();
             const stats = { invalid: 0, tooLong: 0, duplicate: 0, overLimit: 0 };
             let normalizedTextLength = 0;
@@ -2880,7 +2910,7 @@ document.addEventListener('DOMContentLoaded', function() {
                     return;
                 }
 
-                const normalizedUrl = normalizeUrlForOpening(trimmed);
+                const normalizedUrl = normalizeLine(trimmed);
                 if (!normalizedUrl) {
                     stats.invalid += 1;
                     return;
@@ -4379,40 +4409,38 @@ document.addEventListener('DOMContentLoaded', function() {
         return !hasOwn(tab, 'groupInfo') || tab.groupInfo === null || tab.groupInfo === undefined;
       };
 
-      const hasConsistentSessionMetadata = (tabs) => {
-        const groupMetadataByKey = new Map();
+      // Return the window count, or -1 for conflicting metadata. Callers
+      // either pass normalized tabs or request validation of stored records.
+      const inspectSessionWindows = (tabs, urlCache = null) => {
+        let groupMetadataByKey;
         const windowPrivacyByKey = new Map();
 
         for (const tab of tabs) {
+          if (urlCache && !getValidatedSessionTabUrl(tab, urlCache)) return -1;
           const windowKey = tab.windowId === undefined || tab.windowId === null
             ? 'single-window'
             : String(tab.windowId);
-          // Older sessions have no incognito field and retain normal-window
-          // semantics. Never merge conflicting privacy modes into one window.
+          // Legacy records without incognito belong to normal windows.
           const incognito = tab.incognito === true;
-          if (windowPrivacyByKey.has(windowKey) && windowPrivacyByKey.get(windowKey) !== incognito) {
-            return false;
-          }
-          windowPrivacyByKey.set(windowKey, incognito);
+          const previousPrivacy = windowPrivacyByKey.get(windowKey);
+          if (previousPrivacy !== undefined && previousPrivacy !== incognito) return -1;
+          if (previousPrivacy === undefined) windowPrivacyByKey.set(windowKey, incognito);
 
           if (!Number.isSafeInteger(tab.groupId) || tab.groupId < 0) continue;
-
+          // The per-tab check has validated the field types and required
+          // fields. Compare them directly, without serializing every title.
+          groupMetadataByKey ??= new Map();
           const groupKey = `${windowKey}:${tab.groupId}`;
-          const groupInfo = normalizeSessionGroupInfo(tab.groupInfo);
-          if (!isValidSessionGroupInfo(groupInfo, { requireComplete: true })) return false;
-
-          const signature = JSON.stringify([
-            typeof groupInfo.title === 'string' ? groupInfo.title : '',
-            groupInfo.color,
-            groupInfo.collapsed
-          ]);
-          if (groupMetadataByKey.has(groupKey) && groupMetadataByKey.get(groupKey) !== signature) {
-            return false;
+          const info = tab.groupInfo;
+          const previous = groupMetadataByKey.get(groupKey);
+          if (!previous) {
+            groupMetadataByKey.set(groupKey, info);
+          } else if ((previous.title ?? '') !== (info.title ?? '') ||
+              previous.color !== info.color || previous.collapsed !== info.collapsed) {
+            return -1;
           }
-          groupMetadataByKey.set(groupKey, signature);
         }
-
-        return true;
+        return windowPrivacyByKey.size;
       };
 
       const isValidSessionHostname = (hostname) => {
@@ -4602,11 +4630,17 @@ document.addEventListener('DOMContentLoaded', function() {
 
       const isValidUrl = (url) => Boolean(normalizeSessionUrl(url));
 
-      const normalizeSessionTab = (tab) => {
+      const getValidatedSessionTabUrl = (tab, urlCache) => {
         if (!isRecord(tab) || typeof tab.url !== 'string') return null;
 
-        const normalizedUrl = normalizeSessionUrl(tab.url);
-        if (!normalizedUrl) return null;
+        // This bounded cache lives only for one inspection/import. All
+        // non-URL fields are checked even when the exact URL is repeated.
+        let normalizedUrl = urlCache?.get(tab.url);
+        if (!normalizedUrl) {
+          normalizedUrl = normalizeSessionUrl(tab.url);
+          if (!normalizedUrl) return null;
+          if (urlCache && urlCache.size < 512) urlCache.set(tab.url, normalizedUrl);
+        }
 
         if ((hasOwn(tab, 'title') && typeof tab.title !== 'string') ||
             (hasOwn(tab, 'pinned') && typeof tab.pinned !== 'boolean') ||
@@ -4616,8 +4650,12 @@ document.addEventListener('DOMContentLoaded', function() {
           return null;
         }
 
-        if (!isValidSessionTabGroupState(tab)) return null;
+        return isValidSessionTabGroupState(tab) ? normalizedUrl : null;
+      };
 
+      const normalizeSessionTab = (tab, urlCache = null) => {
+        const normalizedUrl = getValidatedSessionTabUrl(tab, urlCache);
+        if (!normalizedUrl) return null;
         const normalizedTab = { url: normalizedUrl };
         if (hasOwn(tab, 'title')) normalizedTab.title = tab.title;
         if (hasOwn(tab, 'pinned')) normalizedTab.pinned = tab.pinned;
@@ -4650,7 +4688,7 @@ document.addEventListener('DOMContentLoaded', function() {
           !SESSION_URL_CONTROL_CHARACTER_REGEX.test(id);
       };
 
-      const isValidSession = (session) => {
+      const isValidSession = (session, urlCache = new Map()) => {
         if (!session ||
             typeof session !== 'object' ||
             Array.isArray(session) ||
@@ -4668,10 +4706,8 @@ document.addEventListener('DOMContentLoaded', function() {
         // 저장/가져오기/복원에서 이미 사용하는 동일한 안전 상한을 기존
         // chrome.storage.local 데이터에도 적용합니다. 먼저 개수를 거른 뒤
         // 최대 300개만 정규화하므로 손상된 대용량 세션이 UI를 멈추게 하지 않습니다.
-        const normalizedTabs = session.tabs.map(normalizeSessionTab);
-        return normalizedTabs.every(Boolean) &&
-          hasConsistentSessionMetadata(normalizedTabs) &&
-          getSessionRestoreWindowCount(normalizedTabs) <= CONSTANTS.LIMITS.MAX_RESTORE_WINDOWS;
+        const windowCount = inspectSessionWindows(session.tabs, urlCache);
+        return windowCount >= 0 && windowCount <= CONSTANTS.LIMITS.MAX_RESTORE_WINDOWS;
       };
 
       const inspectStoredSessions = (value) => {
@@ -4684,13 +4720,14 @@ document.addEventListener('DOMContentLoaded', function() {
 
         const sessions = [];
         const seenSessionIds = new Set();
+        const urlCache = new Map();
         let hasInvalidData = value.length > CONSTANTS.LIMITS.MAX_IMPORT_SESSIONS;
         let totalTabCount = 0;
         const inspectionCount = Math.min(value.length, CONSTANTS.LIMITS.MAX_IMPORT_SESSIONS);
 
         for (let index = 0; index < inspectionCount; index += 1) {
           const session = value[index];
-          if (!isValidSession(session)) {
+          if (!isValidSession(session, urlCache)) {
             hasInvalidData = true;
             continue;
           }
@@ -4825,6 +4862,10 @@ document.addEventListener('DOMContentLoaded', function() {
         return timestampCompare || a.index - b.index;
       };
 
+      // Storage reads and copy-on-write mutations publish a new array.
+      // A refinement may reuse only a complete result from that same array.
+      // Never retain an old session database after a refresh.
+      const sessionSearchResults = new WeakMap();
       const selectSessionsForRender = (searchTerm) => {
         const limit = CONSTANTS.UI.SESSION_RENDER_LIMIT;
         const heap = [];
@@ -4867,6 +4908,14 @@ document.addEventListener('DOMContentLoaded', function() {
           );
         };
 
+        const previous = sessionSearchResults.get(allSessions);
+        if (previous && searchTerm.includes(previous.term)) {
+          // Filtering preserves pin/date/storage order, even for equal dates.
+          const sessions = previous.sessions.filter(matchesSearch);
+          sessionSearchResults.set(allSessions, { term: searchTerm, sessions });
+          return { sessions, matchCount: sessions.length };
+        }
+
         for (let index = 0; index < allSessions.length; index += 1) {
           const session = allSessions[index];
           if (!matchesSearch(session)) continue;
@@ -4892,7 +4941,13 @@ document.addEventListener('DOMContentLoaded', function() {
         }
 
         heap.sort(compareSessionRenderEntries);
-        return { sessions: heap.map(entry => entry.session), matchCount };
+        const sessions = heap.map(entry => entry.session);
+        if (searchTerm && matchCount <= limit) {
+          sessionSearchResults.set(allSessions, { term: searchTerm, sessions });
+        } else {
+          sessionSearchResults.delete(allSessions);
+        }
+        return { sessions, matchCount };
       };
 
       const createSessionRenderLimitNotice = (matchCount) => {
@@ -5267,9 +5322,10 @@ document.addEventListener('DOMContentLoaded', function() {
 
       const restoreSessionTabs = async (session) => {
         const normalizedTabs = Array.isArray(session?.tabs)
-          ? session.tabs.map(normalizeSessionTab)
+          ? session.tabs.map(tab => normalizeSessionTab(tab))
           : [];
-        if (normalizedTabs.some(tab => !tab) || !hasConsistentSessionMetadata(normalizedTabs)) {
+        const restoreWindowCount = normalizedTabs.some(tab => !tab) ? -1 : inspectSessionWindows(normalizedTabs);
+        if (restoreWindowCount < 0) {
           throw new Error('세션 데이터의 탭·그룹 또는 창 정보가 올바르지 않습니다.');
         }
         const validTabs = normalizedTabs;
@@ -5280,7 +5336,6 @@ document.addEventListener('DOMContentLoaded', function() {
         if (validTabs.length > CONSTANTS.LIMITS.MAX_RESTORE_TABS) {
           throw new Error(CONSTANTS.MESSAGES.RESTORE_TOO_MANY_TABS(CONSTANTS.LIMITS.MAX_RESTORE_TABS));
         }
-        const restoreWindowCount = getSessionRestoreWindowCount(validTabs);
         if (restoreWindowCount > CONSTANTS.LIMITS.MAX_RESTORE_WINDOWS) {
           throw new Error(CONSTANTS.MESSAGES.RESTORE_TOO_MANY_WINDOWS(CONSTANTS.LIMITS.MAX_RESTORE_WINDOWS));
         }
@@ -6096,7 +6151,7 @@ document.addEventListener('DOMContentLoaded', function() {
           showToast(CONSTANTS.MESSAGES.SESSION_NOT_FOUND);
           return;
         }
-        const validTabs = session.tabs.map(normalizeSessionTab).filter(Boolean);
+        const validTabs = session.tabs.map(tab => normalizeSessionTab(tab)).filter(Boolean);
         const validTabCount = validTabs.length;
         if (validTabCount === 0) {
           showToast(CONSTANTS.MESSAGES.NO_VALID_TABS_TO_SAVE);
@@ -6326,8 +6381,6 @@ document.addEventListener('DOMContentLoaded', function() {
         }
       };
 
-      const normalizeImportedTab = (tab) => normalizeSessionTab(tab);
-
       const normalizeImportedSessions = (imported) => {
         if (!Array.isArray(imported)) throw new Error('Invalid format');
         if (imported.length > CONSTANTS.LIMITS.MAX_IMPORT_SESSIONS) {
@@ -6335,6 +6388,7 @@ document.addEventListener('DOMContentLoaded', function() {
         }
 
         const valid = [];
+        const urlCache = new Map();
         let totalTabCount = 0;
         for (const session of imported) {
           if (!isRecord(session)) throw new Error('Invalid format');
@@ -6351,10 +6405,11 @@ document.addEventListener('DOMContentLoaded', function() {
             throw new Error(CONSTANTS.MESSAGES.IMPORT_TOO_MANY_TABS_IN_SESSION(CONSTANTS.LIMITS.MAX_TABS_PER_IMPORTED_SESSION));
           }
 
-          const tabs = session.tabs.map(normalizeImportedTab);
+          const tabs = session.tabs.map(tab => normalizeSessionTab(tab, urlCache));
           if (tabs.some(tab => !tab)) throw new Error('Invalid format');
-          if (!hasConsistentSessionMetadata(tabs)) throw new Error('Invalid format');
-          if (getSessionRestoreWindowCount(tabs) > CONSTANTS.LIMITS.MAX_RESTORE_WINDOWS) {
+          const windowCount = inspectSessionWindows(tabs);
+          if (windowCount < 0) throw new Error('Invalid format');
+          if (windowCount > CONSTANTS.LIMITS.MAX_RESTORE_WINDOWS) {
             throw new Error(CONSTANTS.MESSAGES.IMPORT_TOO_MANY_WINDOWS_IN_SESSION(CONSTANTS.LIMITS.MAX_RESTORE_WINDOWS));
           }
           totalTabCount += tabs.length;
@@ -6402,7 +6457,9 @@ document.addEventListener('DOMContentLoaded', function() {
               const usedNames = new Set(sessions.map(session => session.name));
               const nextSuffixByBase = new Map();
               for (const importedSession of valid) {
-                const sessionToImport = JSON.parse(JSON.stringify(importedSession));
+                // Normalization already built private tab and group objects.
+                // Only the top-level ID and name can change during this merge.
+                const sessionToImport = { ...importedSession };
                 if (usedIds.has(String(sessionToImport.id))) {
                   sessionToImport.id = generateUniqueSessionId(sessions, usedIds);
                 }
