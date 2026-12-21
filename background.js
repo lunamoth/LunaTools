@@ -1026,21 +1026,30 @@ class TabManager {
   async initializeCache() {
     try {
       const allTabs = await chrome.tabs.query({ windowType: 'normal' });
-      const liveTabIds = new Set(allTabs.map(tab => tab.id).filter(id => typeof id === 'number'));
-      for (const tabId of this.tabCreationOrder.keys()) {
-        if (!liveTabIds.has(tabId)) this.tabCreationOrder.delete(tabId);
-      }
-      for (const tabId of this.pendingDuplicateNavigation.keys()) {
-        if (!liveTabIds.has(tabId)) this.pendingDuplicateNavigation.delete(tabId);
+      // Only IDs recorded before this snapshot can need pruning. Avoid a
+      // second full list of live IDs on cold starts, even with many windows.
+      if (this.tabCreationOrder.size || this.pendingDuplicateNavigation.size) {
+        const staleIds = new Set(this.tabCreationOrder.keys());
+        for (const id of this.pendingDuplicateNavigation.keys()) staleIds.add(id);
+        for (const tab of allTabs) {
+          if (typeof tab.id === 'number') staleIds.delete(tab.id);
+          if (!staleIds.size) break;
+        }
+        for (const id of staleIds) {
+          this.tabCreationOrder.delete(id);
+          this.pendingDuplicateNavigation.delete(id);
+        }
       }
 
-      this.urlCache.clear();
+      const previousUrls = this.urlCache.size ? this.urlCache : null;
+      if (previousUrls) this.urlCache = new Map();
       this.windowTabIds.clear();
       this.reverseUrlLookup.clear();
       allTabs.forEach(tab => {
         if (!this._isValidTabForProcessing(tab)) return;
         const urlString = this._getTabUrlString(tab);
-        const parsedUrl = this._tryParseUrl(urlString);
+        const previous = previousUrls?.get(tab.id)?.url;
+        const parsedUrl = previous && previous.href === urlString ? previous : this._tryParseUrl(urlString);
         if (parsedUrl) {
           this._addUrlToCache(tab.id, parsedUrl, tab.windowId);
           if (this._hasPendingTabNavigation(tab)) {
@@ -1268,8 +1277,12 @@ class TabManager {
     // Unique URLs need no serial duplicate operation; pending operations still
     // use the original path, and candidates are revalidated inside the queue.
     if (!this.duplicateOperationQueues.has(lockKey)) {
+      const bucket = this.reverseUrlLookup.get(parsedUrl.href);
+      // The usual bucket contains only the current tab. Do not skip a
+      // singleton belonging to another tab or an already queued operation.
+      if (!bucket || (bucket.size === 1 && bucket.has(currentTab.id))) return;
       let hasCandidate = false;
-      for (const entry of this.reverseUrlLookup.get(parsedUrl.href)?.values() || []) {
+      for (const entry of bucket.values()) {
         if (entry.windowId === currentTab.windowId && entry.tabId !== currentTab.id) {
           hasCandidate = true;
           break;
@@ -1481,7 +1494,9 @@ class TabManager {
       const byId = new Map();
       const committedByUrl = new Map();
       for (const tab of tabs) {
-        const url = this._tryParseUrl(this._getTabUrlString(tab));
+        const rawUrl = this._getTabUrlString(tab);
+        const cached = this.urlCache.get(tab.id)?.url;
+        const url = cached && cached.href === rawUrl ? cached : this._tryParseUrl(rawUrl);
         const pending = this._hasPendingTabNavigation(tab);
         byId.set(tab.id, { tab, url, pending });
         if (!url || pending) continue;
@@ -1534,9 +1549,12 @@ class TabManager {
           if (!this._isTabNotFoundError(error)) throw error;
           throw new Error('복원된 탭이 누락되어 확인하지 못했습니다.');
         }
-        liveUrl = this._tryParseUrl(this._getTabUrlString(liveTab));
         let snapshot = snapshots.get(reference.windowId);
         const entry = snapshot.byId.get(liveTab.id);
+        // Still read each live tab. Reuse only the parsed representation
+        // when the newly observed URL exactly matches the snapshot.
+        const rawUrl = this._getTabUrlString(liveTab);
+        liveUrl = entry?.url && entry.url.href === rawUrl ? entry.url : this._tryParseUrl(rawUrl);
         if (!entry || entry.url?.href !== liveUrl?.href ||
             entry.pending !== this._hasPendingTabNavigation(liveTab)) {
           // Navigation may continue while verification reads other tabs.

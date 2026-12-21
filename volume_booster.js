@@ -68,7 +68,9 @@
                 // has already pruned them, or retain them until another removal.
                 if (!root.isConnected) break;
                 if (!element.isConnected) continue;
-                if (!visited.has(element)) {
+                // TreeWalker already checked this node in acceptNode().
+                // The recovery NodeIterator has no filter and still needs the check.
+                if (!restarted || !visited.has(element)) {
                     visited.add(element);
                     collect(element);
                 }

@@ -1,15 +1,20 @@
 // manifest에서 가장 먼저 동기 선언됩니다. 같은 확장의 isolated world에서만
 // 공유하며, 페이지 전체를 감시하지 않고 실제 입력 이벤트의 경로만 확인합니다.
-// Reuse immutable role lookup tables instead of allocating them for each shortcut.
-const lunaToolsInputRoles = new Set(['textbox', 'searchbox', 'combobox']);
-const lunaToolsControlRoles = new Set([
-  'button', 'checkbox', 'switch', 'slider', 'spinbutton', 'grid', 'gridcell',
-  'listbox', 'option', 'menu', 'menubar', 'menuitem', 'menuitemcheckbox',
-  'menuitemradio', 'radio', 'radiogroup', 'tab', 'tablist', 'tree', 'treegrid', 'treeitem'
-]);
+// Most frames never need ARIA or media host lookups.
+let lunaToolsInputRoles, lunaToolsControlRoles;
+function lunaToolsHasProtectedRole(value, includeControls, allowNonEditableControls) {
+  lunaToolsInputRoles ??= new Set(['textbox', 'searchbox', 'combobox']);
+  if (includeControls) lunaToolsControlRoles ??= new Set([
+    'button', 'checkbox', 'switch', 'slider', 'spinbutton', 'grid', 'gridcell',
+    'listbox', 'option', 'menu', 'menubar', 'menuitem', 'menuitemcheckbox',
+    'menuitemradio', 'radio', 'radiogroup', 'tab', 'tablist', 'tree', 'treegrid', 'treeitem'
+  ]);
+  return value.toLowerCase().split(/\s+/).some(role => lunaToolsInputRoles.has(role) ||
+    (!allowNonEditableControls && role === 'application') || (includeControls && lunaToolsControlRoles.has(role)));
+}
 function lunaToolsIsProtectedInputEvent(event, { includeControls = false, includeActiveElement = true, allowNonEditableControls = false } = {}) {
   if (String(document.designMode).toLowerCase() === 'on') return true;
-  const candidates = typeof event.composedPath === 'function' ? event.composedPath().slice() : [];
+  const candidates = typeof event.composedPath === 'function' ? event.composedPath() : [];
   candidates.push(event.target);
   if (includeActiveElement) candidates.push(document.activeElement);
   const visited = new Set();
@@ -27,7 +32,7 @@ function lunaToolsIsProtectedInputEvent(event, { includeControls = false, includ
     const editableValue = element.getAttribute('contenteditable');
     if (editableValue !== null && editableValue.toLowerCase() !== 'false') return true;
     const roleValue = element.getAttribute('role');
-    if (roleValue && roleValue.toLowerCase().split(/\s+/).some(role => lunaToolsInputRoles.has(role) || (!allowNonEditableControls && role === 'application') || (includeControls && lunaToolsControlRoles.has(role)))) return true;
+    if (roleValue && lunaToolsHasProtectedRole(roleValue, includeControls, allowNonEditableControls)) return true;
     if (includeControls && element.matches('button, label, summary, video, audio, canvas, iframe, object, embed, [draggable="true"]')) return true;
 
     candidates.push(element.parentElement || element.getRootNode?.().host);
@@ -76,10 +81,7 @@ async function lunaToolsYieldScan() {
 
 // Web Components가 미디어를 open/closed Shadow DOM 안에 숨겨도 PiP/영상 회전과
 // 후속 미디어 기능이 같은 기준으로 실제 요소를 찾을 수 있게 합니다.
-const lunaToolsStandardShadowHosts = new Set([
-  'article', 'aside', 'blockquote', 'body', 'div', 'footer', 'h1', 'h2', 'h3',
-  'h4', 'h5', 'h6', 'header', 'main', 'nav', 'p', 'section', 'span'
-]);
+let lunaToolsStandardShadowHosts;
 function lunaToolsGetAccessibleShadowRoot(element) {
   if (!(element instanceof HTMLElement)) return null;
   const openRoot = element.shadowRoot;
@@ -90,8 +92,13 @@ function lunaToolsGetAccessibleShadowRoot(element) {
   // Limit bridge calls to possible hosts (including custom elements) rather
   // than excluding closed players embedded in ordinary HTML containers.
   const localName = String(element.localName || '');
-  if (!localName.includes('-') && !element.hasAttribute('is') &&
-      !lunaToolsStandardShadowHosts.has(localName)) return null;
+  if (!localName.includes('-') && !element.hasAttribute('is')) {
+    lunaToolsStandardShadowHosts ??= new Set([
+      'article', 'aside', 'blockquote', 'body', 'div', 'footer', 'h1', 'h2', 'h3',
+      'h4', 'h5', 'h6', 'header', 'main', 'nav', 'p', 'section', 'span'
+    ]);
+    if (!lunaToolsStandardShadowHosts.has(localName)) return null;
+  }
 
   try {
     return chrome.dom?.openOrClosedShadowRoot(element) || null;
@@ -679,7 +686,7 @@ async function lunaToolsWriteTextToClipboard(text) {
 
     handleMouseDown(event) {
       if (!event.isTrusted) return;
-      this._resetState();
+      if (this.isMouseDown || this.suppressNextContextMenu) this._resetState();
       if (event.button !== MouseGestureHandler.RIGHT_MOUSE_BUTTON ||
           event.buttons !== MouseGestureHandler.RIGHT_MOUSE_BUTTON_MASK ||
           event.defaultPrevented || event.ctrlKey || event.altKey || event.shiftKey || event.metaKey ||
@@ -827,7 +834,7 @@ async function lunaToolsWriteTextToClipboard(text) {
     new MouseGestureHandler();
   }
 
-  if (window.self === window.top) {
+  function createKeyboardNavigator() {
     const KB_NAV_CONFIG = Object.freeze({
       cache: { MAX_SIZE: 100, MAX_AGE_MS: 30 * 60 * 1000 },
       navigation: {
@@ -1219,14 +1226,7 @@ async function lunaToolsWriteTextToClipboard(text) {
     }
 
     class KeyboardPageNavigator {
-      static instance = null;
-      static NAV_KEYS_SET = new Set(['ArrowLeft', 'ArrowRight']);
-      static KEY_ARROW_RIGHT = 'ArrowRight';
       constructor() {
-        if (KeyboardPageNavigator.instance) {
-          return KeyboardPageNavigator.instance;
-        }
-        KeyboardPageNavigator.instance = this;
         this.urlPageFinder = new KB_NAV_UrlPageFinder();
         this.domLinkFinder = new KB_NAV_DomLinkFinder();
         this.isNavigating = false;
@@ -1235,57 +1235,22 @@ async function lunaToolsWriteTextToClipboard(text) {
           this._processNavigationKey.bind(this),
           KB_NAV_CONFIG.navigation.DEBOUNCE_DELAY_MS
         );
-        this._bindEventHandlers();
-        this._initializeEventListeners();
       }
-      _bindEventHandlers() {
-          this._handleKeyDown = this._handleKeyDown.bind(this);
-          this._cancelPendingNavigation = () => this._debouncedProcessKey.cancel();
-          this._handlePageShow = this._handlePageShow.bind(this);
-          this._handlePageHide = this._handlePageHide.bind(this);
-          this._handleNavigationSettled = this._handleNavigationSettled.bind(this);
+      cancel() {
+        this._debouncedProcessKey.cancel();
       }
-      _initializeEventListeners() {
-        document.addEventListener('keydown', this._handleKeyDown);
-        document.addEventListener('pointerdown', this._cancelPendingNavigation, true);
-        document.addEventListener('focusin', this._cancelPendingNavigation, true);
-        document.addEventListener('visibilitychange', this._cancelPendingNavigation, true);
-        document.addEventListener('freeze', this._cancelPendingNavigation, true);
-        document.addEventListener('resume', this._cancelPendingNavigation, true);
-        window.addEventListener('blur', this._cancelPendingNavigation, true);
-        window.addEventListener('pageshow', this._handlePageShow);
-        window.addEventListener('pagehide', this._handlePageHide);
-        window.addEventListener('hashchange', this._handleNavigationSettled);
-        window.addEventListener('popstate', this._handleNavigationSettled);
-      }
-      _handlePageShow(event) {
-        if (event.persisted) {
-          this._handleNavigationSettled();
-        }
-      }
-      _handleNavigationSettled() {
+      settleNavigation() {
         this._debouncedProcessKey.cancel();
         this._clearNavigationResetTimer();
         this.isNavigating = false;
         this.urlPageFinder.clearCache();
-        this.domLinkFinder.destroy();
-        this.domLinkFinder = new KB_NAV_DomLinkFinder();
+        this.domLinkFinder.invalidateCache();
       }
-      _handlePageHide(event) {
-          if (!event.persisted) {
-              this.destroy();
-          }
-      }
-      _handleKeyDown(event) {
-        if (!event.isTrusted) return;
-        if (!KeyboardPageNavigator.NAV_KEYS_SET.has(event.key) || this._shouldIgnoreKeyEvent(event)) {
-          this._debouncedProcessKey.cancel();
-          return;
-        }
-        // The latest key wins even if it has no valid destination (e.g. Left
-        // on page 1 immediately after Right). Never execute the earlier key.
-        this._debouncedProcessKey.cancel();
-        const direction = event.key === KeyboardPageNavigator.KEY_ARROW_RIGHT ? 1 : -1;
+      handleArrow(event) {
+        // A newer key always supersedes any pending navigation.
+        this.cancel();
+        if (this._shouldIgnoreKeyEvent(event)) return;
+        const direction = event.key === 'ArrowRight' ? 1 : -1;
 
         const currentUrl = window.location.href;
         if (this.urlPageFinder.shouldIgnoreUrl(currentUrl)) return;
@@ -1301,11 +1266,6 @@ async function lunaToolsWriteTextToClipboard(text) {
         this._debouncedProcessKey(direction, currentUrl);
       }
       _shouldIgnoreKeyEvent(event) {
-        // Shift+Arrow is a native text-selection command even when focus is
-        // outside a form control. Only unmodified arrow keys navigate pages.
-        if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.defaultPrevented || event.isComposing) return true;
-        if (lunaToolsIsProtectedInputEvent(event, { includeControls: true })) return true;
-
         const eventPath = typeof event.composedPath === 'function' ? event.composedPath() : [];
         const candidates = [...eventPath, event.target, document.activeElement];
         return candidates.some(candidate => this.domLinkFinder.isElementFocusableInput(candidate));
@@ -1365,31 +1325,62 @@ async function lunaToolsWriteTextToClipboard(text) {
         }, delayMs);
       }
       destroy() {
-        document.removeEventListener('keydown', this._handleKeyDown);
-        document.removeEventListener('pointerdown', this._cancelPendingNavigation, true);
-        document.removeEventListener('focusin', this._cancelPendingNavigation, true);
-        document.removeEventListener('visibilitychange', this._cancelPendingNavigation, true);
-        document.removeEventListener('freeze', this._cancelPendingNavigation, true);
-        document.removeEventListener('resume', this._cancelPendingNavigation, true);
-        window.removeEventListener('blur', this._cancelPendingNavigation, true);
-        window.removeEventListener('pageshow', this._handlePageShow);
-        window.removeEventListener('pagehide', this._handlePageHide);
-        window.removeEventListener('hashchange', this._handleNavigationSettled);
-        window.removeEventListener('popstate', this._handleNavigationSettled);
         this._clearNavigationResetTimer();
         this._debouncedProcessKey.cancel();
         if (this.urlPageFinder) this.urlPageFinder.destroy();
         if (this.domLinkFinder) this.domLinkFinder.destroy();
-        KeyboardPageNavigator.instance = null;
       }
     }
+    return new KeyboardPageNavigator();
+  }
 
-    if (!KeyboardPageNavigator.instance) {
-        if (document.readyState === 'loading') {
-            document.addEventListener('DOMContentLoaded', () => new KeyboardPageNavigator());
-        } else {
-            new KeyboardPageNavigator();
+  // Preserve listener order and capture phases, including cancellation during
+  // the debounce window. Build the finders only on the first real arrow key.
+  if (window.self === window.top) {
+    const installNavigation = () => {
+      let navigation;
+      const cancel = () => navigation?.cancel();
+      const settled = () => navigation?.settleNavigation();
+      const show = event => { if (event.persisted) settled(); };
+      const keydown = event => {
+        if (!event.isTrusted) return;
+        // Shift+Arrow selects text. Cancel earlier navigation on modified
+        // or protected input without building page finders for those keys.
+        if ((event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') ||
+            event.altKey || event.ctrlKey || event.metaKey || event.shiftKey ||
+            event.defaultPrevented || event.isComposing ||
+            lunaToolsIsProtectedInputEvent(event, { includeControls: true })) {
+          cancel();
+          return;
         }
+        navigation ??= createKeyboardNavigator();
+        navigation.handleArrow(event);
+      };
+      const hide = event => {
+        if (event.persisted) return;
+        listen('removeEventListener');
+        navigation?.destroy();
+        navigation = null;
+      };
+      const listen = method => {
+        document[method]('keydown', keydown);
+        document[method]('pointerdown', cancel, true);
+        document[method]('focusin', cancel, true);
+        document[method]('visibilitychange', cancel, true);
+        document[method]('freeze', cancel, true);
+        document[method]('resume', cancel, true);
+        window[method]('blur', cancel, true);
+        window[method]('pageshow', show);
+        window[method]('pagehide', hide);
+        window[method]('hashchange', settled);
+        window[method]('popstate', settled);
+      };
+      listen('addEventListener');
+    };
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', installNavigation, { once: true });
+    } else {
+      installNavigation();
     }
   }
 
@@ -1402,311 +1393,314 @@ async function lunaToolsWriteTextToClipboard(text) {
     if (lunaToolsIsProtectedInputEvent(event, { allowNonEditableControls: true })) return;
     event.preventDefault();
     event.stopPropagation();
-    pipHandler ??= new PictureInPictureHandler();
+    pipHandler ??= createPictureInPictureHandler();
     void pipHandler.toggle().catch(error => console.warn('LunaTools: PiP 전환 실패', error));
   }, true);
 
-  class PictureInPictureHandler {
-    static PIP_RESTRICTED_ATTRIBUTES = ['disablePictureInPicture'];
-    static PLAYBACK_START_TIMEOUT_MS = 3000;
+  function createPictureInPictureHandler() {
+    class PictureInPictureHandler {
+      static PIP_RESTRICTED_ATTRIBUTES = ['disablePictureInPicture'];
+      static PLAYBACK_START_TIMEOUT_MS = 3000;
 
-    constructor() {
-      this._overrideStates = new WeakMap();
-      this._isToggling = false;
-    }
-
-    _findBestVideoCandidate() {
-      const videos = lunaToolsFindElementsAcrossShadowRoots('video');
-      if (videos.length === 0) return null;
-
-      // Camera, screen-share, and WebRTC videos can play through srcObject
-      // while src/currentSrc and <source> are all absent.
-      const hasPlayableSource = (v) => Boolean(
-        v.srcObject || v.hasAttribute('src') || v.querySelector('source') || v.currentSrc
-      );
-
-      const isPlayableAndVisible = (v) => {
-        if (!(v.readyState > 0) || !hasPlayableSource(v) ||
-            !(v.offsetHeight > 0 && v.offsetWidth > 0)) return false;
-        const style = getComputedStyle(v);
-        return style.visibility === 'visible' && style.display !== 'none' && style.opacity !== '0';
+      constructor() {
+        this._overrideStates = new WeakMap();
+        this._isToggling = false;
       }
 
-      const scoreVideo = (v) => {
-        // Each ranking pass contains only strict candidates or only
-        // fallback candidates. The visibility bonus is constant within it.
-        let score = candidateVideos.length ? 100 : 0;
-        if (!v.paused) score += 50;
-        if (!v.muted) score += 20;
-        const area = v.offsetWidth * v.offsetHeight;
-        if (area > 0) {
-            score += Math.min(area, 1000000) / 10000;
-        }
-        const rect = v.getBoundingClientRect();
-        const isInViewport = rect.top < window.innerHeight && rect.bottom >= 0 &&
-                             rect.left < window.innerWidth && rect.right >= 0;
-        if (isInViewport) {
-            score += 30;
-        }
-        return score;
-      };
+      _findBestVideoCandidate() {
+        const videos = lunaToolsFindElementsAcrossShadowRoots('video');
+        if (videos.length === 0) return null;
 
-      const candidateVideos = videos.filter(v => isPlayableAndVisible(v));
+        // Camera, screen-share, and WebRTC videos can play through srcObject
+        // while src/currentSrc and <source> are all absent.
+        const hasPlayableSource = (v) => Boolean(
+          v.srcObject || v.hasAttribute('src') || v.querySelector('source') || v.currentSrc
+        );
 
-      if (candidateVideos.length === 0) {
-          const lessStrictVideos = videos.filter(v => hasPlayableSource(v) && (v.offsetWidth > 0 || v.offsetHeight > 0 || v.videoWidth > 0 || v.videoHeight > 0));
-          if(lessStrictVideos.length > 0) {
-            return lunaToolsHighestScore(lessStrictVideos, scoreVideo);
+        const isPlayableAndVisible = (v) => {
+          if (!(v.readyState > 0) || !hasPlayableSource(v) ||
+              !(v.offsetHeight > 0 && v.offsetWidth > 0)) return false;
+          const style = getComputedStyle(v);
+          return style.visibility === 'visible' && style.display !== 'none' && style.opacity !== '0';
+        }
+
+        const scoreVideo = (v) => {
+          // Each ranking pass contains only strict candidates or only
+          // fallback candidates. The visibility bonus is constant within it.
+          let score = candidateVideos.length ? 100 : 0;
+          if (!v.paused) score += 50;
+          if (!v.muted) score += 20;
+          const area = v.offsetWidth * v.offsetHeight;
+          if (area > 0) {
+              score += Math.min(area, 1000000) / 10000;
           }
-          return null;
-      }
+          const rect = v.getBoundingClientRect();
+          const isInViewport = rect.top < window.innerHeight && rect.bottom >= 0 &&
+                               rect.left < window.innerWidth && rect.right >= 0;
+          if (isInViewport) {
+              score += 30;
+          }
+          return score;
+        };
 
-      // A large paused video can otherwise outscore the video actually playing.
-      const playingVideos = candidateVideos.filter(video => !video.paused && !video.ended);
-      const prioritizedVideos = playingVideos.length > 0 ? playingVideos : candidateVideos;
-      return lunaToolsHighestScore(prioritizedVideos, scoreVideo);
-    }
+        const candidateVideos = videos.filter(v => isPlayableAndVisible(v));
 
-    _captureVideoState(videoElement) {
-      const attributeStates = new Map();
-      PictureInPictureHandler.PIP_RESTRICTED_ATTRIBUTES.forEach(attr => {
-        attributeStates.set(attr, {
-          present: videoElement.hasAttribute(attr),
-          value: videoElement.getAttribute(attr)
-        });
-      });
-
-      return {
-        attributeStates,
-        hadOwnDisablePictureInPicture: Object.prototype.hasOwnProperty.call(videoElement, 'disablePictureInPicture'),
-        ownDisablePictureInPictureDescriptor: Object.getOwnPropertyDescriptor(videoElement, 'disablePictureInPicture'),
-        disablePictureInPictureValue: Boolean(videoElement.disablePictureInPicture),
-        muted: videoElement.muted,
-        paused: videoElement.paused,
-        playbackChanged: false,
-        muteRestorePending: false,
-        restored: false
-      };
-    }
-
-    _removePiPRestrictions(videoElement) {
-        PictureInPictureHandler.PIP_RESTRICTED_ATTRIBUTES.forEach(attr => {
-            if (videoElement.hasAttribute(attr)) {
-                try {
-                    videoElement.removeAttribute(attr);
-                } catch (e) {
-                }
+        if (candidateVideos.length === 0) {
+            const lessStrictVideos = videos.filter(v => hasPlayableSource(v) && (v.offsetWidth > 0 || v.offsetHeight > 0 || v.videoWidth > 0 || v.videoHeight > 0));
+            if(lessStrictVideos.length > 0) {
+              return lunaToolsHighestScore(lessStrictVideos, scoreVideo);
             }
+            return null;
+        }
+
+        // A large paused video can otherwise outscore the video actually playing.
+        const playingVideos = candidateVideos.filter(video => !video.paused && !video.ended);
+        const prioritizedVideos = playingVideos.length > 0 ? playingVideos : candidateVideos;
+        return lunaToolsHighestScore(prioritizedVideos, scoreVideo);
+      }
+
+      _captureVideoState(videoElement) {
+        const attributeStates = new Map();
+        PictureInPictureHandler.PIP_RESTRICTED_ATTRIBUTES.forEach(attr => {
+          attributeStates.set(attr, {
+            present: videoElement.hasAttribute(attr),
+            value: videoElement.getAttribute(attr)
+          });
         });
-    }
 
-    _restoreVideoState(videoElement, state) {
-      if (!state || state.restored) return;
-      state.restored = true;
-
-      for (const [attr, attrState] of state.attributeStates) {
-        try {
-          if (attrState.present) {
-            videoElement.setAttribute(attr, attrState.value ?? '');
-          } else {
-            videoElement.removeAttribute(attr);
-          }
-        } catch (_) {
-        }
+        return {
+          attributeStates,
+          hadOwnDisablePictureInPicture: Object.prototype.hasOwnProperty.call(videoElement, 'disablePictureInPicture'),
+          ownDisablePictureInPictureDescriptor: Object.getOwnPropertyDescriptor(videoElement, 'disablePictureInPicture'),
+          disablePictureInPictureValue: Boolean(videoElement.disablePictureInPicture),
+          muted: videoElement.muted,
+          paused: videoElement.paused,
+          playbackChanged: false,
+          muteRestorePending: false,
+          restored: false
+        };
       }
 
-      try {
-        if (state.hadOwnDisablePictureInPicture && state.ownDisablePictureInPictureDescriptor) {
-          Object.defineProperty(videoElement, 'disablePictureInPicture', state.ownDisablePictureInPictureDescriptor);
-        } else {
-          delete videoElement.disablePictureInPicture;
-        }
-      } catch (_) {
-        try {
-          videoElement.disablePictureInPicture = state.disablePictureInPictureValue;
-        } catch (_) {
-        }
+      _removePiPRestrictions(videoElement) {
+          PictureInPictureHandler.PIP_RESTRICTED_ATTRIBUTES.forEach(attr => {
+              if (videoElement.hasAttribute(attr)) {
+                  try {
+                      videoElement.removeAttribute(attr);
+                  } catch (e) {
+                  }
+              }
+          });
       }
 
-      if (state.playbackChanged) {
-        this._restoreTemporaryMute(videoElement, state);
-        if (state.paused && !videoElement.paused) {
+      _restoreVideoState(videoElement, state) {
+        if (!state || state.restored) return;
+        state.restored = true;
+
+        for (const [attr, attrState] of state.attributeStates) {
           try {
-            videoElement.pause();
+            if (attrState.present) {
+              videoElement.setAttribute(attr, attrState.value ?? '');
+            } else {
+              videoElement.removeAttribute(attr);
+            }
           } catch (_) {
           }
         }
-      }
-
-      this._overrideStates.delete(videoElement);
-    }
-
-    _restoreTemporaryMute(videoElement, state) {
-      if (!state?.muteRestorePending) return;
-      try {
-        videoElement.muted = state.muted;
-        state.muteRestorePending = false;
-      } catch (_) {
-      }
-    }
-
-    async _ensureVideoReady(videoElement) {
-      if (!videoElement) {
-        return;
-      }
-      if (videoElement.readyState >= HTMLMediaElement.HAVE_METADATA) {
-        return;
-      }
-      if (videoElement.readyState < HTMLMediaElement.HAVE_METADATA) {
-        try {
-          await new Promise((resolve, reject) => {
-            let timeoutId = null;
-            const onLoadedMetadata = () => {
-              clearTimeout(timeoutId);
-              videoElement.removeEventListener('loadedmetadata', onLoadedMetadata);
-              videoElement.removeEventListener('error', onError);
-              resolve();
-            };
-            const onError = (event) => {
-              clearTimeout(timeoutId);
-              videoElement.removeEventListener('loadedmetadata', onLoadedMetadata);
-              videoElement.removeEventListener('error', onError);
-              resolve();
-            };
-
-            videoElement.addEventListener('loadedmetadata', onLoadedMetadata);
-            videoElement.addEventListener('error', onError);
-
-            if (videoElement.readyState === 0 && videoElement.networkState === HTMLMediaElement.NETWORK_EMPTY && (videoElement.src || videoElement.querySelector('source[src]')?.src) ) {
-                videoElement.load();
-            }
-
-            timeoutId = setTimeout(() => {
-              videoElement.removeEventListener('loadedmetadata', onLoadedMetadata);
-              videoElement.removeEventListener('error', onError);
-              resolve();
-            }, 3000);
-          });
-        } catch (loadError) {
-        }
-      }
-    }
-
-    async _attemptEnterPiPWithOverrides(targetVideo) {
-        if (targetVideo.disablePictureInPicture) {
-            try {
-                Object.defineProperty(targetVideo, 'disablePictureInPicture', {
-                    configurable: true, writable: true, value: false
-                });
-                if (targetVideo.disablePictureInPicture) {
-                    targetVideo.disablePictureInPicture = false;
-                }
-            } catch (eDefineProp) {
-                try {
-                    targetVideo.disablePictureInPicture = false;
-                } catch (eDirectAssign) {
-                }
-            }
-        }
-        await targetVideo.requestPictureInPicture();
-    }
-
-    async toggle() {
-      if (this._isToggling) return;
-      this._isToggling = true;
-
-      try {
-        if (document.pictureInPictureElement) {
-          const activeVideo = document.pictureInPictureElement;
-          try {
-            await document.exitPictureInPicture();
-          } catch (error) {
-          }
-          if (document.pictureInPictureElement !== activeVideo) {
-            this._restoreVideoState(activeVideo, this._overrideStates.get(activeVideo));
-          }
-          return;
-        }
-
-        const targetVideo = this._findBestVideoCandidate();
-        if (!targetVideo) {
-          return;
-        }
-
-        await this._ensureVideoReady(targetVideo);
-        const overrideState = this._captureVideoState(targetVideo);
-        this._overrideStates.set(targetVideo, overrideState);
-        this._removePiPRestrictions(targetVideo);
-        let enteredPictureInPicture = false;
 
         try {
-          if (targetVideo.paused && (targetVideo.videoWidth < 100 || targetVideo.videoHeight < 100)) {
-              let playbackTimeoutId = null;
-              let playbackTimedOut = false;
-              try {
-                  overrideState.playbackChanged = true;
-                  overrideState.muteRestorePending = !targetVideo.muted;
-                  targetVideo.muted = true;
-                  // play() can remain pending while a stream buffers. Bound
-                  // this temporary playback attempt so it cannot retain the
-                  // toggle lock, mute state and PiP overrides indefinitely.
-                  await Promise.race([
-                      targetVideo.play(),
-                      new Promise(resolve => {
-                          playbackTimeoutId = setTimeout(() => {
-                              playbackTimedOut = true;
-                              resolve();
-                          }, PictureInPictureHandler.PLAYBACK_START_TIMEOUT_MS);
-                      })
-                  ]);
-                  // The enclosing finally restores playback/attributes and
-                  // releases the lock. Do not enter PiP after a timed-out play.
-                  if (playbackTimedOut) return;
-              } catch(playError) {
-              } finally {
-                  if (playbackTimeoutId !== null) clearTimeout(playbackTimeoutId);
-              }
-          }
-
-          await targetVideo.requestPictureInPicture();
-          enteredPictureInPicture = true;
-          this._addLeavePiPListener(targetVideo, overrideState);
-        } catch (initialError) {
-          const isPipDisabledError = initialError.name === 'InvalidStateError' &&
-                                     (initialError.message.includes('disablePictureInPicture') ||
-                                      initialError.message.toLowerCase().includes('picture-in-picture is disabled'));
-
-          if (isPipDisabledError) {
-              try {
-                  await this._attemptEnterPiPWithOverrides(targetVideo);
-                  enteredPictureInPicture = true;
-                  this._addLeavePiPListener(targetVideo, overrideState);
-              } catch (finalAttemptError) {
-              }
+          if (state.hadOwnDisablePictureInPicture && state.ownDisablePictureInPictureDescriptor) {
+            Object.defineProperty(videoElement, 'disablePictureInPicture', state.ownDisablePictureInPictureDescriptor);
           } else {
+            delete videoElement.disablePictureInPicture;
+          }
+        } catch (_) {
+          try {
+            videoElement.disablePictureInPicture = state.disablePictureInPictureValue;
+          } catch (_) {
+          }
+        }
+
+        if (state.playbackChanged) {
+          this._restoreTemporaryMute(videoElement, state);
+          if (state.paused && !videoElement.paused) {
+            try {
+              videoElement.pause();
+            } catch (_) {
+            }
+          }
+        }
+
+        this._overrideStates.delete(videoElement);
+      }
+
+      _restoreTemporaryMute(videoElement, state) {
+        if (!state?.muteRestorePending) return;
+        try {
+          videoElement.muted = state.muted;
+          state.muteRestorePending = false;
+        } catch (_) {
+        }
+      }
+
+      async _ensureVideoReady(videoElement) {
+        if (!videoElement) {
+          return;
+        }
+        if (videoElement.readyState >= HTMLMediaElement.HAVE_METADATA) {
+          return;
+        }
+        if (videoElement.readyState < HTMLMediaElement.HAVE_METADATA) {
+          try {
+            await new Promise((resolve, reject) => {
+              let timeoutId = null;
+              const onLoadedMetadata = () => {
+                clearTimeout(timeoutId);
+                videoElement.removeEventListener('loadedmetadata', onLoadedMetadata);
+                videoElement.removeEventListener('error', onError);
+                resolve();
+              };
+              const onError = (event) => {
+                clearTimeout(timeoutId);
+                videoElement.removeEventListener('loadedmetadata', onLoadedMetadata);
+                videoElement.removeEventListener('error', onError);
+                resolve();
+              };
+
+              videoElement.addEventListener('loadedmetadata', onLoadedMetadata);
+              videoElement.addEventListener('error', onError);
+
+              if (videoElement.readyState === 0 && videoElement.networkState === HTMLMediaElement.NETWORK_EMPTY && (videoElement.src || videoElement.querySelector('source[src]')?.src) ) {
+                  videoElement.load();
+              }
+
+              timeoutId = setTimeout(() => {
+                videoElement.removeEventListener('loadedmetadata', onLoadedMetadata);
+                videoElement.removeEventListener('error', onError);
+                resolve();
+              }, 3000);
+            });
+          } catch (loadError) {
+          }
+        }
+      }
+
+      async _attemptEnterPiPWithOverrides(targetVideo) {
+          if (targetVideo.disablePictureInPicture) {
+              try {
+                  Object.defineProperty(targetVideo, 'disablePictureInPicture', {
+                      configurable: true, writable: true, value: false
+                  });
+                  if (targetVideo.disablePictureInPicture) {
+                      targetVideo.disablePictureInPicture = false;
+                  }
+              } catch (eDefineProp) {
+                  try {
+                      targetVideo.disablePictureInPicture = false;
+                  } catch (eDirectAssign) {
+                  }
+              }
+          }
+          await targetVideo.requestPictureInPicture();
+      }
+
+      async toggle() {
+        if (this._isToggling) return;
+        this._isToggling = true;
+
+        try {
+          if (document.pictureInPictureElement) {
+            const activeVideo = document.pictureInPictureElement;
+            try {
+              await document.exitPictureInPicture();
+            } catch (error) {
+            }
+            if (document.pictureInPictureElement !== activeVideo) {
+              this._restoreVideoState(activeVideo, this._overrideStates.get(activeVideo));
+            }
+            return;
+          }
+
+          const targetVideo = this._findBestVideoCandidate();
+          if (!targetVideo) {
+            return;
+          }
+
+          await this._ensureVideoReady(targetVideo);
+          const overrideState = this._captureVideoState(targetVideo);
+          this._overrideStates.set(targetVideo, overrideState);
+          this._removePiPRestrictions(targetVideo);
+          let enteredPictureInPicture = false;
+
+          try {
+            if (targetVideo.paused && (targetVideo.videoWidth < 100 || targetVideo.videoHeight < 100)) {
+                let playbackTimeoutId = null;
+                let playbackTimedOut = false;
+                try {
+                    overrideState.playbackChanged = true;
+                    overrideState.muteRestorePending = !targetVideo.muted;
+                    targetVideo.muted = true;
+                    // play() can remain pending while a stream buffers. Bound
+                    // this temporary playback attempt so it cannot retain the
+                    // toggle lock, mute state and PiP overrides indefinitely.
+                    await Promise.race([
+                        targetVideo.play(),
+                        new Promise(resolve => {
+                            playbackTimeoutId = setTimeout(() => {
+                                playbackTimedOut = true;
+                                resolve();
+                            }, PictureInPictureHandler.PLAYBACK_START_TIMEOUT_MS);
+                        })
+                    ]);
+                    // The enclosing finally restores playback/attributes and
+                    // releases the lock. Do not enter PiP after a timed-out play.
+                    if (playbackTimedOut) return;
+                } catch(playError) {
+                } finally {
+                    if (playbackTimeoutId !== null) clearTimeout(playbackTimeoutId);
+                }
+            }
+
+            await targetVideo.requestPictureInPicture();
+            enteredPictureInPicture = true;
+            this._addLeavePiPListener(targetVideo, overrideState);
+          } catch (initialError) {
+            const isPipDisabledError = initialError.name === 'InvalidStateError' &&
+                                       (initialError.message.includes('disablePictureInPicture') ||
+                                        initialError.message.toLowerCase().includes('picture-in-picture is disabled'));
+
+            if (isPipDisabledError) {
+                try {
+                    await this._attemptEnterPiPWithOverrides(targetVideo);
+                    enteredPictureInPicture = true;
+                    this._addLeavePiPListener(targetVideo, overrideState);
+                } catch (finalAttemptError) {
+                }
+            } else {
+            }
+          } finally {
+            if (enteredPictureInPicture && overrideState.playbackChanged) {
+              // A small paused video may need a temporary muted play() to make
+              // PiP available. Restore its original sound state as soon as PiP
+              // starts; otherwise the entire PiP session stays unintentionally
+              // silent until the user closes the floating player.
+              this._restoreTemporaryMute(targetVideo, overrideState);
+            }
+            if (!enteredPictureInPicture) {
+              this._restoreVideoState(targetVideo, overrideState);
+            }
           }
         } finally {
-          if (enteredPictureInPicture && overrideState.playbackChanged) {
-            // A small paused video may need a temporary muted play() to make
-            // PiP available. Restore its original sound state as soon as PiP
-            // starts; otherwise the entire PiP session stays unintentionally
-            // silent until the user closes the floating player.
-            this._restoreTemporaryMute(targetVideo, overrideState);
-          }
-          if (!enteredPictureInPicture) {
-            this._restoreVideoState(targetVideo, overrideState);
-          }
+          this._isToggling = false;
         }
-      } finally {
-        this._isToggling = false;
+      }
+
+      _addLeavePiPListener(videoElement, overrideState) {
+          videoElement.addEventListener('leavepictureinpicture', () => {
+            this._restoreVideoState(videoElement, overrideState);
+          }, { once: true });
       }
     }
-
-    _addLeavePiPListener(videoElement, overrideState) {
-        videoElement.addEventListener('leavepictureinpicture', () => {
-          this._restoreVideoState(videoElement, overrideState);
-        }, { once: true });
-    }
+    return new PictureInPictureHandler();
   }
 
   function initializeTextConverter() {

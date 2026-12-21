@@ -17,8 +17,8 @@ document.addEventListener('DOMContentLoaded', () => {
     const tabButtons = document.querySelectorAll('.tab-btn');
     const tabContents = document.querySelectorAll('.tab-content');
 
-    // Select all elements for the glass effect (including the new guide cards)
-    const elementsWithHighlight = document.querySelectorAll('.liquid-glass, .btn--primary');
+    // Only the glass pseudo-element reads the pointer coordinates.
+    const elementsWithHighlight = document.querySelectorAll('.liquid-glass');
 
     // --- Storage Keys ---
     const STORAGE_KEYS = {
@@ -267,12 +267,20 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const initializeDynamicHighlight = () => {
         elementsWithHighlight.forEach(element => {
+            let previousX, previousY;
             element.addEventListener('mousemove', (e) => {
                 const rect = element.getBoundingClientRect();
                 const x = e.clientX - rect.left;
                 const y = e.clientY - rect.top;
-                element.style.setProperty('--mouse-x', `${x}px`);
-                element.style.setProperty('--mouse-y', `${y}px`);
+                // Re-read the current rectangle even if the pointer is still.
+                if (x !== previousX) {
+                    element.style.setProperty('--mouse-x', `${x}px`);
+                    previousX = x;
+                }
+                if (y !== previousY) {
+                    element.style.setProperty('--mouse-y', `${y}px`);
+                    previousY = y;
+                }
             });
         });
     };

@@ -773,17 +773,18 @@ document.addEventListener('DOMContentLoaded', function() {
         // Yield between batches so a maximum-size TXT file cannot monopolize the panel.
         const visitUrlTextLines = async (inputText, visitLine, isCancelled = () => false) => {
             const text = String(inputText ?? '');
-            const lineBreak = /\r\n?|\n/g;
+            // Textarea values use LF. Only mixed/CR input needs regex matches.
+            const lineBreak = text.includes('\r') ? /\r\n?|\n/g : null;
             let start = 0;
             let lineCount = 0;
             let lastYieldAt = performance.now();
 
             while (start <= text.length) {
                 if ((lineCount & 255) === 0 && isCancelled()) return false;
-                const separator = lineBreak.exec(text);
-                visitLine(text.slice(start, separator?.index ?? text.length));
-                if (!separator) break;
-                start = lineBreak.lastIndex;
+                const end = lineBreak ? (lineBreak.exec(text)?.index ?? -1) : text.indexOf('\n', start);
+                visitLine(text.slice(start, end < 0 ? text.length : end));
+                if (end < 0) break;
+                start = lineBreak ? lineBreak.lastIndex : end + 1;
                 lineCount++;
 
                 if ((lineCount & 255) === 0 && performance.now() - lastYieldAt >= 12) {
@@ -805,28 +806,52 @@ document.addEventListener('DOMContentLoaded', function() {
 
             try {
                 let urls = [];
+                const compare = new Intl.Collator(undefined, { sensitivity: 'base' }).compare;
+                let runLength = 0;
+                let descending = false;
                 const completed = await visitUrlTextLines(snapshot.urls, line => {
                     const url = line.trim();
-                    if (url) urls.push(url);
+                    if (!url) return;
+                    // A descending run must be strict. Reversing ties would
+                    // change the relative order of case- or accent-equivalent URLs.
+                    if (!urls.length) runLength = 1;
+                    else if (runLength === urls.length) {
+                        const falls = compare(urls[urls.length - 1], url) > 0;
+                        if (urls.length === 1) descending = falls;
+                        if (falls === descending) runLength++;
+                    }
+                    urls.push(url);
                 }, isCancelled);
                 if (!completed || urls.length === 0) return;
 
                 // Reuse one collator and yield during a stable merge sort.
                 // Per-comparison localeCompare options and one synchronous
                 // full sort can otherwise block this panel for many seconds.
-                const collator = new Intl.Collator(undefined, { sensitivity: 'base' });
-                let buffer = new Array(urls.length);
                 let operations = 0;
                 let lastYieldAt = performance.now();
-                for (let width = 1; width < urls.length; width *= 2) {
+                if (descending) {
+                    for (let i = 0, j = runLength - 1; i < j; i++, j--) {
+                        [urls[i], urls[j]] = [urls[j], urls[i]];
+                        if ((++operations & 2047) === 0 && performance.now() - lastYieldAt >= 12) {
+                            await new Promise(resolve => setTimeout(resolve, 0));
+                            if (isCancelled()) return;
+                            lastYieldAt = performance.now();
+                        }
+                    }
+                }
+                // A single run needs no merge buffer. Runs wholly inside the
+                // ordered prefix just copy their values, with normal yield checks.
+                let buffer = runLength === urls.length ? null : new Array(urls.length);
+                for (let width = 1; buffer && width < urls.length; width *= 2) {
                     for (let start = 0; start < urls.length; start += width * 2) {
                         const middle = Math.min(start + width, urls.length);
                         const end = Math.min(start + width * 2, urls.length);
+                        const inOrder = end <= runLength;
                         let left = start;
-                        let right = middle;
+                        let right = inOrder ? end : middle;
                         for (let output = start; output < end; output++) {
                             buffer[output] = right >= end ||
-                                (left < middle && collator.compare(urls[left], urls[right]) <= 0)
+                                (left < middle && compare(urls[left], urls[right]) <= 0)
                                 ? urls[left++] : urls[right++];
                             if ((++operations & 2047) === 0 && performance.now() - lastYieldAt >= 12) {
                                 await new Promise(resolve => setTimeout(resolve, 0));
@@ -4909,11 +4934,15 @@ document.addEventListener('DOMContentLoaded', function() {
         };
 
         const previous = sessionSearchResults.get(allSessions);
-        if (previous && searchTerm.includes(previous.term)) {
+        // An exact repeat can reuse the count even for a truncated result.
+        // A refined query must see every previous match, including hidden rows.
+        if (previous?.term === searchTerm) return previous.result;
+        if (previous && previous.result.matchCount <= limit && searchTerm.includes(previous.term)) {
           // Filtering preserves pin/date/storage order, even for equal dates.
-          const sessions = previous.sessions.filter(matchesSearch);
-          sessionSearchResults.set(allSessions, { term: searchTerm, sessions });
-          return { sessions, matchCount: sessions.length };
+          const sessions = previous.result.sessions.filter(matchesSearch);
+          const result = { sessions, matchCount: sessions.length };
+          sessionSearchResults.set(allSessions, { term: searchTerm, result });
+          return result;
         }
 
         for (let index = 0; index < allSessions.length; index += 1) {
@@ -4942,12 +4971,9 @@ document.addEventListener('DOMContentLoaded', function() {
 
         heap.sort(compareSessionRenderEntries);
         const sessions = heap.map(entry => entry.session);
-        if (searchTerm && matchCount <= limit) {
-          sessionSearchResults.set(allSessions, { term: searchTerm, sessions });
-        } else {
-          sessionSearchResults.delete(allSessions);
-        }
-        return { sessions, matchCount };
+        const result = { sessions, matchCount };
+        sessionSearchResults.set(allSessions, { term: searchTerm, result });
+        return result;
       };
 
       const createSessionRenderLimitNotice = (matchCount) => {

@@ -119,22 +119,22 @@
         #listenerOptions = { capture: true, passive: false };
 
         #boundHandlePointerDown = this.#handlePointerDown.bind(this);
-        #boundHandlePointerMove = this.#handlePointerMove.bind(this);
+        #boundHandlePointerMove;
         #boundHandleMouseDown = this.#handleMouseDown.bind(this);
-        #boundHandleMouseMove = this.#handleMouseMove.bind(this);
-        #boundHandleMouseUp = this.#handleMouseUp.bind(this);
-        #boundHandlePointerUp = this.#handlePointerUp.bind(this);
+        #boundHandleMouseMove;
+        #boundHandleMouseUp;
+        #boundHandlePointerUp;
         #boundHandleKeyDown = this.#handleKeyDown.bind(this);
         #boundHandleKeyUp = this.#handleKeyUp.bind(this);
         #boundHandleInteractionAbort = this.#handleInteractionAbort.bind(this);
         #boundHandleVisibilityChange = this.#handleVisibilityChange.bind(this);
         #boundHandleFocusChange = this.#handleFocusChange.bind(this);
         #boundHandleEditableFocus = this.#handleEditableFocus.bind(this);
-        #boundHandleWheel = this.#handleWheel.bind(this);
-        #boundHandleViewportChange = this.#handleViewportChange.bind(this);
+        #boundHandleWheel;
+        #boundHandleViewportChange;
         #boundHandlePointerCapture = this.#handlePointerCapture.bind(this);
-        #boundHandleMouseOut = this.#handleMouseOut.bind(this);
-        #boundHandleMouseOver = this.#handleMouseOver.bind(this);
+        #boundHandleMouseOut;
+        #boundHandleMouseOver;
 
         constructor() {
             this.#addEventListeners();
@@ -181,6 +181,16 @@
         }
 
         #attachGestureListeners() {
+            // Keep stable listener identities across drags, without creating
+            // move, release and viewport callbacks on pages that never drag.
+            this.#boundHandleViewportChange ??= this.#handleViewportChange.bind(this);
+            this.#boundHandleWheel ??= this.#handleWheel.bind(this);
+            this.#boundHandlePointerUp ??= this.#handlePointerUp.bind(this);
+            this.#boundHandleMouseUp ??= this.#handleMouseUp.bind(this);
+            this.#boundHandleMouseMove ??= this.#handleMouseMove.bind(this);
+            this.#boundHandleMouseOver ??= this.#handleMouseOver.bind(this);
+            this.#boundHandleMouseOut ??= this.#handleMouseOut.bind(this);
+            this.#boundHandlePointerMove ??= this.#handlePointerMove.bind(this);
             document.addEventListener('pointermove', this.#boundHandlePointerMove, { capture: true, passive: true });
             document.addEventListener('mouseout', this.#boundHandleMouseOut, { capture: true, passive: true });
             document.addEventListener('mouseover', this.#boundHandleMouseOver, { capture: true, passive: true });
@@ -197,6 +207,7 @@
         }
 
         #detachGestureListeners() {
+            if (!this.#boundHandlePointerMove) return;
             document.removeEventListener('pointermove', this.#boundHandlePointerMove, true);
             document.removeEventListener('mouseout', this.#boundHandleMouseOut, true);
             document.removeEventListener('mouseover', this.#boundHandleMouseOver, true);
@@ -206,6 +217,7 @@
         }
 
         #detachViewportListeners() {
+            if (!this.#boundHandleViewportChange) return;
             window.removeEventListener('wheel', this.#boundHandleWheel, true);
             window.removeEventListener('scroll', this.#boundHandleViewportChange, true);
             window.removeEventListener('resize', this.#boundHandleViewportChange);
@@ -213,13 +225,7 @@
 
         #removeEventListeners() {
             document.removeEventListener('pointerdown', this.#boundHandlePointerDown, true);
-            document.removeEventListener('pointermove', this.#boundHandlePointerMove, true);
-            document.removeEventListener('mouseout', this.#boundHandleMouseOut, true);
-            document.removeEventListener('mouseover', this.#boundHandleMouseOver, true);
             document.removeEventListener('mousedown', this.#boundHandleMouseDown, this.#listenerOptions);
-            document.removeEventListener('mousemove', this.#boundHandleMouseMove, this.#listenerOptions);
-            window.removeEventListener('mouseup', this.#boundHandleMouseUp, this.#listenerOptions);
-            window.removeEventListener('pointerup', this.#boundHandlePointerUp, true);
             document.removeEventListener('keydown', this.#boundHandleKeyDown, this.#listenerOptions);
             document.removeEventListener('keyup', this.#boundHandleKeyUp, this.#listenerOptions);
             window.removeEventListener('blur', this.#boundHandleFocusChange);
@@ -234,8 +240,6 @@
             window.removeEventListener('lostpointercapture', this.#boundHandlePointerCapture, true);
             window.removeEventListener('dragstart', this.#boundHandleInteractionAbort, true);
             window.removeEventListener('dragend', this.#boundHandleInteractionAbort, true);
-            window.removeEventListener('wheel', this.#boundHandleWheel, true);
-            window.removeEventListener('scroll', this.#boundHandleViewportChange, true);
             window.removeEventListener('resize', this.#boundHandleViewportChange);
             document.removeEventListener('visibilitychange', this.#boundHandleVisibilityChange, true);
         }
