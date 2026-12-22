@@ -50,49 +50,54 @@
     const DRAG_WORK_BUDGET_EXCEEDED = Symbol('LunaToolsDragWorkBudgetExceeded');
 
     class DragSelector {
-        static CONFIG = {
-            MODIFIERS: {
-                alt: { color: '40, 205, 65', emoji: '🐢', label: '2초 지연 열기' },
-                ctrl: { color: '0, 122, 255', emoji: '📋', label: '복사' },
-                shift: { color: '255, 45, 85', emoji: '🚀', label: '열기' }
-            },
-            STYLE: {
-                EMOJI_FONT_SIZE_PX: 24,
-                LABEL_FONT_SIZE_PX: 18,
-                LABEL_FONT_FAMILY: "'Lato', '나눔바른고딕', -apple-system, 'BlinkMacSystemFont', 'Segoe UI', 'Roboto', sans-serif"
-            },
-            CSS_CLASSES: {
-                FADE_OUT: 'ds-fade-out-final'
-            },
-            ATTRIBUTES: {
-                STYLE_OWNER: 'data-lunatools-drag-selector-style',
-                OVERLAY_OWNER: 'data-lunatools-drag-selector-overlay',
-                HIGHLIGHT_OWNER: 'data-lunatools-drag-selector-highlight'
-            },
-            BEHAVIOR: {
-                MIN_DRAG_DISTANCE: 10,
-                AUTO_SCROLL_ZONE: 50,
-                AUTO_SCROLL_SPEED: 15,
-                Z_INDEX: 2147483646
-            },
-            LIMITS: {
-                MAX_URLS_PER_ACTION: 100,
-                MAX_URL_LENGTH: 2048,
-                MAX_SCAN_ELEMENTS: 50000,
-                MAX_SCAN_LINKS: 10000
-            },
-            TIMING: {
-                FADE_OUT_DURATION_MS: 250,
-                DELAY_OPEN_INTERVAL_MS: 2000,
-                MAX_SYNC_WORK_MS: 32,
-                MAX_SCAN_SLICE_MS: 8,
-                MAX_SCAN_SLICE_ELEMENTS: 250,
-                OUTSIDE_DOCUMENT_RELEASE_MS: 1500,
-                // OS/Chromium이 포인터 해제·blur 계열 이벤트를 유실하더라도
-                // 확장 프로그램의 드래그 상태가 무기한 유지되지 않게 합니다.
-                MAX_GESTURE_DURATION_MS: 30000
-            }
-        };
+        // Ordinary browsing does not use the overlay/scan configuration.
+        // Construct it on the first actual use, not for every idle page.
+        static #config;
+        static get CONFIG() {
+            return DragSelector.#config ??= {
+                MODIFIERS: {
+                    alt: { color: '40, 205, 65', emoji: '🐢', label: '2초 지연 열기' },
+                    ctrl: { color: '0, 122, 255', emoji: '📋', label: '복사' },
+                    shift: { color: '255, 45, 85', emoji: '🚀', label: '열기' }
+                },
+                STYLE: {
+                    EMOJI_FONT_SIZE_PX: 24,
+                    LABEL_FONT_SIZE_PX: 18,
+                    LABEL_FONT_FAMILY: "'Lato', '나눔바른고딕', -apple-system, 'BlinkMacSystemFont', 'Segoe UI', 'Roboto', sans-serif"
+                },
+                CSS_CLASSES: {
+                    FADE_OUT: 'ds-fade-out-final'
+                },
+                ATTRIBUTES: {
+                    STYLE_OWNER: 'data-lunatools-drag-selector-style',
+                    OVERLAY_OWNER: 'data-lunatools-drag-selector-overlay',
+                    HIGHLIGHT_OWNER: 'data-lunatools-drag-selector-highlight'
+                },
+                BEHAVIOR: {
+                    MIN_DRAG_DISTANCE: 10,
+                    AUTO_SCROLL_ZONE: 50,
+                    AUTO_SCROLL_SPEED: 15,
+                    Z_INDEX: 2147483646
+                },
+                LIMITS: {
+                    MAX_URLS_PER_ACTION: 100,
+                    MAX_URL_LENGTH: 2048,
+                    MAX_SCAN_ELEMENTS: 50000,
+                    MAX_SCAN_LINKS: 10000
+                },
+                TIMING: {
+                    FADE_OUT_DURATION_MS: 250,
+                    DELAY_OPEN_INTERVAL_MS: 2000,
+                    MAX_SYNC_WORK_MS: 32,
+                    MAX_SCAN_SLICE_MS: 8,
+                    MAX_SCAN_SLICE_ELEMENTS: 250,
+                    OUTSIDE_DOCUMENT_RELEASE_MS: 1500,
+                    // OS/Chromium이 포인터 해제·blur 계열 이벤트를 유실하더라도
+                    // 확장 프로그램의 드래그 상태가 무기한 유지되지 않게 합니다.
+                    MAX_GESTURE_DURATION_MS: 30000
+                }
+            };
+        }
 
         #isDragging = false;
         #startPos = { x: 0, y: 0 };
@@ -495,8 +500,9 @@
         async #rescanSelectedLinksIncrementally(selectionRect, task) {
             // Final hit testing uses the live document. Infinite scrolling can add or replace
             // visible anchors after the initial preview. Keep at most the action limit plus one.
+            // The selected set already contains every accepted URL; a
+            // second identical deduplication set provides no additional check.
             const selected = new Set();
-            const seenUrls = new Set();
             const queue = [task.body];
             const { MAX_SCAN_SLICE_MS, MAX_SCAN_SLICE_ELEMENTS } = DragSelector.CONFIG.TIMING;
             const { MAX_URLS_PER_ACTION, MAX_URL_LENGTH } = DragSelector.CONFIG.LIMITS;
@@ -518,9 +524,8 @@
                         const url = this.#getLinkUrl(element);
                         if (url && ['http:', 'https:'].includes(url.protocol) &&
                             !url.username && !url.password && url.hostname &&
-                            url.href.length <= MAX_URL_LENGTH && !seenUrls.has(url.href) &&
+                            url.href.length <= MAX_URL_LENGTH && !selected.has(url.href) &&
                             this.#hasVisibleLinkRect(element, selectionRect)) {
-                            seenUrls.add(url.href);
                             // Freeze the URL that actually passed hit testing.
                             // A yielded scan may outlive an href/DOM mutation.
                             // Re-reading element.href afterward can open a URL
@@ -718,7 +723,10 @@
                 const text = count > maxUrls
                     ? `${count}개 선택됨 · 최대 ${maxUrls}개 ${config.label}`
                     : count > 0 ? `${count}개 ${config.label}` : config.label;
-                this.#indicatorLabel.textContent = text + (this.#activeLinkScanTask?.previewTruncated ? ' · 일부만 표시' : '');
+                const label = text + (this.#activeLinkScanTask?.previewTruncated ? ' · 일부만 표시' : '');
+                // Swapping highlighted links without a count change must
+                // not recreate the label's text node or trigger observers.
+                if (this.#indicatorLabel.textContent !== label) this.#indicatorLabel.textContent = label;
             }
         }
 
@@ -1270,8 +1278,15 @@
     const DRAG_SETTINGS_RETRY_INITIAL_MS = 1000;
     const DRAG_SETTINGS_RETRY_MAX_MS = 30000;
     let dragSettingsGeneration = 0;
+    let dragSettingsRetryTimer = null;
+    const clearDragSettingsRetry = () => {
+        if (dragSettingsRetryTimer === null) return;
+        clearTimeout(dragSettingsRetryTimer);
+        dragSettingsRetryTimer = null;
+    };
 
     const loadAndSyncDragSelectorState = async (retryDelay = DRAG_SETTINGS_RETRY_INITIAL_MS) => {
+        clearDragSettingsRetry();
         const generation = ++dragSettingsGeneration;
 
         try {
@@ -1286,7 +1301,8 @@
 
             // Keep the site's own drag handling while settings are unavailable.
             // A newer storage event cancels this retry through the generation check.
-            setTimeout(() => {
+            dragSettingsRetryTimer = setTimeout(() => {
+                dragSettingsRetryTimer = null;
                 if (generation === dragSettingsGeneration && chrome.runtime?.id) {
                     void loadAndSyncDragSelectorState(Math.min(retryDelay * 2, DRAG_SETTINGS_RETRY_MAX_MS));
                 }
@@ -1303,6 +1319,7 @@
             // 초기 storage.get보다 최신인 설정 변경이 도착했다면, 늦게 도착한 초기 콜백이
             // 새 설정을 덮어쓰며 드래그 훅을 재활성화하지 못하도록 세대를 무효화합니다.
             ++dragSettingsGeneration;
+            clearDragSettingsRetry();
             syncDragSelectorState(changes.disabledDragSites.newValue);
         });
     } catch {}

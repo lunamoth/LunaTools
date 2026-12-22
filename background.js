@@ -1152,12 +1152,13 @@ class TabManager {
       // Read URL components once per unit. Avoid constructing path keys for
       // hosts which never tie, and keep locale and stable ordering unchanged.
       for (const unit of sortableUnits) unit.sortHost = unit.parsedUrl.hostname;
+      const compareText = new Intl.Collator().compare;
       sortableUnits.sort((a, b) => {
-        const hostCompare = a.sortHost.localeCompare(b.sortHost);
+        const hostCompare = compareText(a.sortHost, b.sortHost);
         if (hostCompare !== 0) return hostCompare;
         a.sortPath ??= a.parsedUrl.pathname + a.parsedUrl.search + a.parsedUrl.hash;
         b.sortPath ??= b.parsedUrl.pathname + b.parsedUrl.search + b.parsedUrl.hash;
-        return a.sortPath.localeCompare(b.sortPath) || a.originalOrder - b.originalOrder;
+        return compareText(a.sortPath, b.sortPath) || a.originalOrder - b.originalOrder;
       });
 
       // URL을 확인할 수 없는 chrome:// 등의 탭/그룹은 현재 슬롯에 고정하고,
@@ -1253,34 +1254,40 @@ class TabManager {
   }
 
   _selectDuplicateTabToKeep(liveTabs, currentTabId, currentBecameDuplicate) {
-    const pinnedTabs = liveTabs.filter(tab => Boolean(tab.pinned));
-    const candidates = pinnedTabs.length > 0 ? pinnedTabs : liveTabs;
-
-    // 현재 탭의 이동으로 중복이 발생한 경우에는 기존 탭을 우선 보존합니다.
-    // 단, 현재 탭만 고정되어 있다면 사용자가 명시적으로 고정한 현재 탭을 보존합니다.
-    if (currentBecameDuplicate) {
-      const existingCandidates = candidates.filter(tab => tab.id !== currentTabId);
-      if (existingCandidates.length > 0) {
-        return existingCandidates.reduce((oldest, tab) =>
-          this._compareTabAge(tab, oldest) < 0 ? tab : oldest
-        );
+    // Stable single pass: pinned wins, then an existing tab (when the
+    // current tab initiated duplication), then age and index/ID as before.
+    let best = liveTabs[0];
+    let bestPinned = !!best.pinned;
+    let bestIsCurrent = currentBecameDuplicate && best.id === currentTabId;
+    for (let index = 1; index < liveTabs.length; index++) {
+      const tab = liveTabs[index];
+      const pinned = !!tab.pinned;
+      const isCurrent = currentBecameDuplicate && tab.id === currentTabId;
+      const preferred = pinned !== bestPinned ? pinned :
+        isCurrent !== bestIsCurrent ? !isCurrent : this._compareTabAge(tab, best) < 0;
+      if (preferred) {
+        best = tab;
+        bestPinned = pinned;
+        bestIsCurrent = isCurrent;
       }
     }
-
-    return candidates.reduce((oldest, tab) =>
-      this._compareTabAge(tab, oldest) < 0 ? tab : oldest
-    );
+    return best;
   }
 
   async _findAndHandleDuplicates(currentTab, parsedUrl, currentBecameDuplicate = false) {
-    const lockKey = `${currentTab.windowId}\u0000${parsedUrl.href}`;
-    // Unique URLs need no serial duplicate operation; pending operations still
-    // use the original path, and candidates are revalidated inside the queue.
+    const href = parsedUrl.href;
+    const bucket = this.reverseUrlLookup.get(href);
+    // A normal unique page has no active duplicate queue at all. Avoid
+    // constructing the composite key for every completed navigation.
+    const isUnique = !bucket || (bucket.size === 1 && bucket.has(currentTab.id));
+    if (isUnique && this.duplicateOperationQueues.size === 0) return;
+    const lockKey = `${currentTab.windowId}\u0000${href}`;
+    // Pending operations still use the original path, and candidates
+    // are revalidated inside the queue.
     if (!this.duplicateOperationQueues.has(lockKey)) {
-      const bucket = this.reverseUrlLookup.get(parsedUrl.href);
       // The usual bucket contains only the current tab. Do not skip a
       // singleton belonging to another tab or an already queued operation.
-      if (!bucket || (bucket.size === 1 && bucket.has(currentTab.id))) return;
+      if (isUnique) return;
       let hasCandidate = false;
       for (const entry of bucket.values()) {
         if (entry.windowId === currentTab.windowId && entry.tabId !== currentTab.id) {

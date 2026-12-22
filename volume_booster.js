@@ -399,6 +399,10 @@
             for (const mediaRef of this.#trackedMediaRefs) {
                 if (!mediaRef.deref()) this.#trackedMediaRefs.delete(mediaRef);
             }
+            this.#pruneDeadDetachedMediaRefs();
+        }
+
+        #pruneDeadDetachedMediaRefs() {
             // Only delete the current dead entry; no snapshot array needed.
             for (const mediaRef of this.#disconnectedMediaRefs) {
                 if (!mediaRef.deref()) this.#disconnectedMediaRefs.delete(mediaRef);
@@ -527,13 +531,18 @@
 
         cleanupRemovedNodes() {
             if (!this.#hasSetupMedia) return;
-            this.#pruneDeadMediaRefs();
+            this.#pruneDeadDetachedMediaRefs();
 
             // DOM removal can include hundreds of thousands of unrelated nodes,
             // even while OFF. Only our already-routed media need cleanup.
             for (const mediaRef of this.#trackedMediaRefs) {
                 const media = mediaRef.deref();
-                if (!media) continue;
+                // Combine dead-reference pruning with removal handling,
+                // instead of traversing the entire tracked set twice.
+                if (!media) {
+                    this.#trackedMediaRefs.delete(mediaRef);
+                    continue;
+                }
                 const audioComponents = this.#sourceNodeMap.get(media);
                 if (audioComponents && !media.isConnected && audioComponents.connected) {
                     if (!media.paused && !media.ended) {

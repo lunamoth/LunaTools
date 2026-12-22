@@ -287,6 +287,7 @@ async function lunaToolsWriteTextToClipboard(text) {
   // Preserve fresh storage reads, but reuse deterministic URL parsing across SPA navigation.
   // Two bounded caches keep lock and block interpretation separate.
   const siteRuleParseCaches = [];
+  let siteKeywordCache;
   function parseSiteRule(rawRule, { allowPath = false } = {}) {
     const entry = String(rawRule || '').trim();
     const cache = siteRuleParseCaches[allowPath ? 1 : 0] ??= new Map();
@@ -343,8 +344,19 @@ async function lunaToolsWriteTextToClipboard(text) {
     );
   }
 
-  function includesSearchParameters(currentParams, expectedSearch) {
-    const expectedParams = new URLSearchParams(expectedSearch);
+  function includesSearchParameters(currentParams, expectedParams) {
+    // The common one-parameter rule needs neither a set of keys nor a
+    // mutable list of matches. Empty values still match any present value.
+    if (expectedParams.size === 1) {
+      const [key, value] = expectedParams.entries().next().value;
+      if (value === '') return currentParams.has(key);
+      if (currentParams.size <= 16) return currentParams.getAll(key).includes(value);
+      // Do not allocate an array containing every value of a large repeated key.
+      for (const [currentKey, currentValue] of currentParams) {
+        if (currentKey === key && currentValue === value) return true;
+      }
+      return false;
+    }
 
     // Small query strings are cheaper with native getAll() than with nested
     // Maps. Use the bounded original algorithm for the common case.
@@ -405,8 +417,13 @@ async function lunaToolsWriteTextToClipboard(text) {
 
       // Compare the visible keyword with its UTF-8 spelling in the URL. Keep
       // reserved delimiters and existing escapes intact (e.g. %2F is not /).
-      const keyword = normalizeUrlEscapes(ruleText.replace(/[^\x21-\x7e]+/gu,
-        part => encodeURIComponent(part.toWellFormed())));
+      siteKeywordCache ??= new Map();
+      let keyword = siteKeywordCache.get(ruleText);
+      if (keyword === undefined) {
+        keyword = normalizeUrlEscapes(ruleText.replace(/[^\x21-\x7e]+/gu,
+          part => encodeURIComponent(part.toWellFormed())));
+        if (siteKeywordCache.size < 256) siteKeywordCache.set(ruleText, keyword);
+      }
       comparison.href ??= normalizeUrlEscapes(currentUrl.href);
       if (comparison.href.includes(keyword)) return true;
       // Only form-style query strings use a literal plus to represent a space.
@@ -437,13 +454,13 @@ async function lunaToolsWriteTextToClipboard(text) {
     // 단순 부분 문자열만으로 차단하지 않습니다. 그 밖의 경우 기존의
     // 경로 경계·쿼리 순서 무관 매칭을 그대로 사용합니다.
     comparison.pathQueryHash ??= normalizeUrlEscapes(currentUrl.pathname + currentUrl.search + currentUrl.hash);
-    if (comparison.pathQueryHash.startsWith(normalizeUrlEscapes(structuredRule.literalPathQueryHash))) {
+    if (comparison.pathQueryHash.startsWith(structuredRule.normalizedPrefix ??= normalizeUrlEscapes(structuredRule.literalPathQueryHash))) {
       return true;
     }
 
     if (structuredRule.pathname) {
       const currentPath = comparison.path ??= normalizeUrlEscapes(currentUrl.pathname.replace(/\/+$/, '') || '/');
-      const expectedPath = normalizeUrlEscapes(structuredRule.pathname);
+      const expectedPath = structuredRule.normalizedPath ??= normalizeUrlEscapes(structuredRule.pathname);
       if (currentPath !== expectedPath && !currentPath.startsWith(`${expectedPath}/`)) {
         return false;
       }
@@ -453,12 +470,15 @@ async function lunaToolsWriteTextToClipboard(text) {
     // parameters (including a different order) must not bypass the rule.
     if (structuredRule.search) {
       comparison.params ??= new URLSearchParams(currentUrl.search);
-      if (!includesSearchParameters(comparison.params, structuredRule.search)) return false;
+      // The expected parameters are read-only; each comparison still
+      // builds its own mutable matching state.
+      const expectedParams = structuredRule.expectedParams ??= new URLSearchParams(structuredRule.search);
+      if (!includesSearchParameters(comparison.params, expectedParams)) return false;
     }
 
     if (structuredRule.hash) {
       const currentHash = comparison.hash ??= normalizeUrlEscapes(currentUrl.hash.replace(/\/+$/, ''));
-      const expectedHash = normalizeUrlEscapes(structuredRule.hash);
+      const expectedHash = structuredRule.normalizedHash ??= normalizeUrlEscapes(structuredRule.hash);
       if (currentHash !== expectedHash && !currentHash.startsWith(`${expectedHash}/`)) {
         return false;
       }
@@ -607,7 +627,10 @@ async function lunaToolsWriteTextToClipboard(text) {
       lunaToolsOnSyncChange(changes => {
         if (changes.lockedSites || changes.blockedSites) {
           if (changes.lockedSites) siteRuleParseCaches[0]?.clear();
-          if (changes.blockedSites) siteRuleParseCaches[1]?.clear();
+          if (changes.blockedSites) {
+            siteRuleParseCaches[1]?.clear();
+            siteKeywordCache?.clear();
+          }
           recheckSiteSettings();
         }
       });
@@ -3960,12 +3983,33 @@ async function lunaToolsWriteTextToClipboard(text) {
         }
     };
 
+    // Number#toLocaleString with options constructs an Intl formatter on
+    // every call. Conversion output reuses a small, lazy set of exact options.
+    let originalNumberFormatter;
+    const fractionNumberFormatters = new Map();
+    const formatWithFractionDigits = (value, minimum, maximum) => {
+        const key = `${minimum}:${maximum}`;
+        let formatter = fractionNumberFormatters.get(key);
+        if (!formatter) {
+            formatter = new Intl.NumberFormat(undefined, {
+                minimumFractionDigits: minimum, maximumFractionDigits: maximum
+            });
+            if (fractionNumberFormatters.size < 64) fractionNumberFormatters.set(key, formatter);
+        }
+        return formatter.format(value);
+    };
+    window.addEventListener('languagechange', () => {
+        originalNumberFormatter = undefined;
+        fractionNumberFormatters.clear();
+    });
+
     const Formatter = {
         // 입력 수량은 변환 결과와 달리 임의로 소수 둘째 자리에서 반올림하지
         // 않습니다. 작은 금액이나 단위가 0 또는 다른 값으로 표시되면 실제
         // 계산에 사용한 값과 팝업·복사 내용이 서로 달라집니다.
         formatOriginalNumber: function(number) {
-            return number.toLocaleString(undefined, { maximumSignificantDigits: 17 });
+            originalNumberFormatter ??= new Intl.NumberFormat(undefined, { maximumSignificantDigits: 17 });
+            return originalNumberFormatter.format(number);
         },
         prepareNumberForKoreanFormatting: function(number) {
             if (number === null || isNaN(number)) return null;
@@ -4023,7 +4067,7 @@ async function lunaToolsWriteTextToClipboard(text) {
             if (remainingVal > 0 || (parts.length === 0 && numAbsForCalc > 0)) {
                 const valToFormat = (parts.length === 0 && numAbsForCalc > 0) ? numAbsForCalc : remainingVal;
                 const { roundedValue, decimalPlaces, minFractionDigits } = Formatter.determineFormattingDetails(valToFormat);
-                const remainingStr = roundedValue.toLocaleString(undefined, { minimumFractionDigits: minFractionDigits, maximumFractionDigits: decimalPlaces });
+                const remainingStr = formatWithFractionDigits(roundedValue, minFractionDigits, decimalPlaces);
                 if (remainingStr !== "0" || parts.length === 0) parts.push(remainingStr);
             }
 
@@ -4056,10 +4100,9 @@ async function lunaToolsWriteTextToClipboard(text) {
                 fractionDigits = Math.max(fractionDigits, requiredDigits);
             }
             const roundedValue = Utils.parseFloatLenient(value.toFixed(fractionDigits));
-            return value.toLocaleString(undefined, {
-                minimumFractionDigits: (Number.isInteger(roundedValue) && fractionDigits > 0 && value !== 0) ? 0 : fractionDigits,
-                maximumFractionDigits: fractionDigits
-            });
+            return formatWithFractionDigits(value,
+                (Number.isInteger(roundedValue) && fractionDigits > 0 && value !== 0) ? 0 : fractionDigits,
+                fractionDigits);
         },
         formatPhysicalUnitResult: function(originalValue, originalUnitText, convertedValue, targetUnitCode, unitInfo, defaultPrecision = 2) {
             if (originalValue === null || convertedValue === null || !unitInfo) return { html: UI_STRINGS.ERROR_UNIT_CONVERSION, plainText: UI_STRINGS.ERROR_UNIT_CONVERSION };

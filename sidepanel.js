@@ -846,7 +846,10 @@ document.addEventListener('DOMContentLoaded', function() {
                     for (let start = 0; start < urls.length; start += width * 2) {
                         const middle = Math.min(start + width, urls.length);
                         const end = Math.min(start + width * 2, urls.length);
-                        const inOrder = end <= runLength;
+                        // Both halves are sorted already. When their
+                        // boundary is ordered, copy without per-item collation.
+                        const inOrder = end <= runLength || middle === end ||
+                            compare(urls[middle - 1], urls[middle]) <= 0;
                         let left = start;
                         let right = inOrder ? end : middle;
                         for (let output = start; output < end; output++) {
@@ -958,9 +961,8 @@ document.addEventListener('DOMContentLoaded', function() {
 
                 // A worst-first heap retains the same first 300 entries as a
                 // stable full sort, including URLs equal under base collation.
-                const entry = { url: normalizedUrl, order };
                 if (urls.length < CONFIG.MAX_URLS_PER_RUN) {
-                    urls.push(entry);
+                    urls.push({ url: normalizedUrl, order });
                     let index = urls.length - 1;
                     while (index > 0) {
                         const parent = Math.floor((index - 1) / 2);
@@ -968,8 +970,10 @@ document.addEventListener('DOMContentLoaded', function() {
                         [urls[index], urls[parent]] = [urls[parent], urls[index]];
                         index = parent;
                     }
-                } else if (compareEntries(entry, urls[0]) < 0) {
-                    urls[0] = entry;
+                } else if (collator.compare(normalizedUrl, urls[0].url) < 0) {
+                    // A new entry always has a later order than the current
+                    // heap, so a collation tie cannot improve the worst entry.
+                    urls[0] = { url: normalizedUrl, order };
                     let index = 0;
                     while (true) {
                         const left = index * 2 + 1;
@@ -4081,7 +4085,8 @@ document.addEventListener('DOMContentLoaded', function() {
             });
             const observerConfig = {
                 childList: true, subtree: true, characterData: true,
-                attributes: true, attributeFilter: ['style', 'class', 'value', 'disabled', 'checked', 'selected', 'open']
+                // The callback never acts on disabled/checked/selected/open.
+                attributes: true, attributeFilter: ['style', 'class', 'value']
             };
             const observeElements = [
                 UI.urlQueue, UI.currentListIndicator, UI.inputWrapperContent,
@@ -5017,11 +5022,11 @@ document.addEventListener('DOMContentLoaded', function() {
         const item = sessionItemTemplate.content.cloneNode(true).firstElementChild;
         item.dataset.sessionId = session.id;
         if (session.isPinned) item.classList.add('pinned');
-        const groupIds = new Set();
+        let groupIds;
         for (const tab of session.tabs) {
-          if (Number.isInteger(tab.groupId) && tab.groupId >= 0) groupIds.add(tab.groupId);
+          if (Number.isInteger(tab.groupId) && tab.groupId >= 0) (groupIds ??= new Set()).add(tab.groupId);
         }
-        const groupCount = groupIds.size;
+        const groupCount = groupIds?.size ?? 0;
         const sessionIdNum = getSessionTimestamp(session);
         const dateMeta = formatDate(sessionIdNum, dateFormatter);
         const countMeta = `탭: ${session.tabs.length}${groupCount > 0 ? `, 그룹: ${groupCount}` : ''}`;
@@ -5039,9 +5044,10 @@ document.addEventListener('DOMContentLoaded', function() {
           { action: CONSTANTS.ACTIONS.PIN, title: session.isPinned ? '고정 해제' : '세션 고정', icon: session.isPinned ? '📍' : '📌' },
           { action: CONSTANTS.ACTIONS.DELETE, title: '삭제', icon: '🗑️' },
         ];
+        const actionInProgress = activeSessionActions.has(String(session.id));
         actions.forEach(({ action, title, icon }) => {
           const button = createActionButton(action, title, icon);
-          button.disabled = activeSessionActions.has(String(session.id));
+          button.disabled = actionInProgress;
           sessionActions.appendChild(button);
         });
         const detailsList = item.querySelector('.session-details-list');
