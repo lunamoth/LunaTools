@@ -839,11 +839,24 @@ document.addEventListener('DOMContentLoaded', function() {
                         }
                     }
                 }
-                // A single run needs no merge buffer. Runs wholly inside the
-                // ordered prefix just copy their values, with normal yield checks.
+                // Seed the ordered prefix into both buffers once. At each
+                // width, complete merge blocks inside that prefix are already
+                // correct in either buffer. Only boundary/tail blocks need work.
                 let buffer = runLength === urls.length ? null : new Array(urls.length);
+                if (buffer) {
+                    const seededPrefixLength = runLength - (runLength % 2);
+                    for (let i = 0; i < seededPrefixLength; i++) {
+                        buffer[i] = urls[i];
+                        if ((++operations & 2047) === 0 && performance.now() - lastYieldAt >= 12) {
+                            await new Promise(resolve => setTimeout(resolve, 0));
+                            if (isCancelled()) return;
+                            lastYieldAt = performance.now();
+                        }
+                    }
+                }
                 for (let width = 1; buffer && width < urls.length; width *= 2) {
-                    for (let start = 0; start < urls.length; start += width * 2) {
+                    const firstMergeStart = Math.floor(runLength / (width * 2)) * (width * 2);
+                    for (let start = firstMergeStart; start < urls.length; start += width * 2) {
                         const middle = Math.min(start + width, urls.length);
                         const end = Math.min(start + width * 2, urls.length);
                         // Both halves are sorted already. When their
@@ -5018,8 +5031,23 @@ document.addEventListener('DOMContentLoaded', function() {
         sessionListEl.replaceChildren(fragment);
       };
       
+      // Prepare the static action subtree once. A detached prototype never
+      // contains session data or listeners; every row gets its own fresh clone.
+      let sessionRowPrototype;
       const createSessionListItem = (session, dateFormatter) => {
-        const item = sessionItemTemplate.content.cloneNode(true).firstElementChild;
+        if (!sessionRowPrototype) {
+          sessionRowPrototype = sessionItemTemplate.content.cloneNode(true).firstElementChild;
+          const actions = sessionRowPrototype.querySelector('.session-actions');
+          actions.append(
+            createActionButton(CONSTANTS.ACTIONS.RESTORE, '복원(열기)', '🚀'),
+            createActionButton(CONSTANTS.ACTIONS.COPY, 'URL 복사', '📋'),
+            createActionButton(CONSTANTS.ACTIONS.UPDATE, '덮어쓰기', '🔄'),
+            createActionButton(CONSTANTS.ACTIONS.RENAME, '이름 변경', '✏️'),
+            createActionButton(CONSTANTS.ACTIONS.PIN, '세션 고정', '📌'),
+            createActionButton(CONSTANTS.ACTIONS.DELETE, '삭제', '🗑️')
+          );
+        }
+        const item = sessionRowPrototype.cloneNode(true);
         item.dataset.sessionId = session.id;
         if (session.isPinned) item.classList.add('pinned');
         let groupIds;
@@ -5036,20 +5064,14 @@ document.addEventListener('DOMContentLoaded', function() {
         item.querySelector('.session-meta-date').textContent = dateMeta;
         item.querySelector('.session-meta-count').textContent = countMeta;
         const sessionActions = item.querySelector('.session-actions');
-        const actions = [
-          { action: CONSTANTS.ACTIONS.RESTORE, title: '복원(열기)', icon: '🚀' },
-          { action: CONSTANTS.ACTIONS.COPY, title: 'URL 복사', icon: '📋' },
-          { action: CONSTANTS.ACTIONS.UPDATE, title: '덮어쓰기', icon: '🔄' },
-          { action: CONSTANTS.ACTIONS.RENAME, title: '이름 변경', icon: '✏️' },
-          { action: CONSTANTS.ACTIONS.PIN, title: session.isPinned ? '고정 해제' : '세션 고정', icon: session.isPinned ? '📍' : '📌' },
-          { action: CONSTANTS.ACTIONS.DELETE, title: '삭제', icon: '🗑️' },
-        ];
-        const actionInProgress = activeSessionActions.has(String(session.id));
-        actions.forEach(({ action, title, icon }) => {
-          const button = createActionButton(action, title, icon);
-          button.disabled = actionInProgress;
-          sessionActions.appendChild(button);
-        });
+        if (session.isPinned) {
+          const pinButton = sessionActions.querySelector('.pin-btn');
+          pinButton.title = '고정 해제';
+          pinButton.textContent = '📍';
+        }
+        if (activeSessionActions.has(String(session.id))) {
+          for (const button of sessionActions.children) button.disabled = true;
+        }
         const detailsList = item.querySelector('.session-details-list');
         const populateSessionDetails = () => {
           if (detailsList.dataset.loaded === 'true') return;

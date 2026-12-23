@@ -74,7 +74,7 @@ function isValidOpenTabHostname(hostname) {
   return labels.every(label => HOSTNAME_LABEL_REGEX.test(label));
 }
 
-function normalizeOpenTabUrl(rawUrl) {
+function normalizeOpenTabUrl(rawUrl, requestState = null) {
   if (typeof rawUrl !== 'string') return null;
 
   const trimmed = rawUrl.trim();
@@ -83,11 +83,11 @@ function normalizeOpenTabUrl(rawUrl) {
   if (/^[\\/]/.test(trimmed)) return null;
 
   const hasHttpScheme = /^https?:\/\//i.test(trimmed);
-  const protocolMatch = trimmed.match(/^([a-z][a-z0-9+.-]*):/i);
+  const protocolMatch = !hasHttpScheme && trimmed.match(/^([a-z][a-z0-9+.-]*):/i);
 
   // Bare host:port values such as example.com:8443 are valid user input.
   // Other explicit non-web schemes (javascript:, data:, chrome:, file:, ...) must never be opened here.
-  if (protocolMatch && !hasHttpScheme) {
+  if (protocolMatch) {
     const candidateScheme = protocolMatch[1].toLowerCase();
     const valueAfterColon = trimmed.slice(protocolMatch[0].length);
     const looksLikeBareHostWithPort =
@@ -99,11 +99,17 @@ function normalizeOpenTabUrl(rawUrl) {
 
   try {
     const parsed = new URL(candidate);
-    if (!SAFE_WEB_PROTOCOLS.has(parsed.protocol) || !isValidOpenTabHostname(parsed.hostname)) return null;
-    if (parsed.href.length > MAX_OPEN_TAB_URL_LENGTH) return null;
+    if (!SAFE_WEB_PROTOCOLS.has(parsed.protocol)) return null;
+    const hostname = parsed.hostname;
+    if (hostname !== requestState?.validHost) {
+      if (!isValidOpenTabHostname(hostname)) return null;
+      if (requestState) requestState.validHost = hostname;
+    }
+    const href = parsed.href;
+    if (href.length > MAX_OPEN_TAB_URL_LENGTH) return null;
     // Avoid misleading URLs such as https://trusted.example@evil.example/.
     if (parsed.username || parsed.password) return null;
-    return parsed.href;
+    return href;
   } catch (_) {
     return null;
   }
@@ -132,6 +138,29 @@ function normalizeOpenTabsRequestUrls(rawUrls) {
   stats.overLimit += Math.max(0, requested - inputCount);
 
   let payloadChars = 0;
+  // The normal drag/URL opener already deduplicates its input. Enable a
+  // bounded per-request cache only if a small sample actually repeats.
+  const requestState = { validHost: null };
+  let normalizeRequestUrl = normalizeOpenTabUrl;
+  if (inputCount >= 8) {
+    const sample = rawUrls.slice(0, Math.min(inputCount, 32));
+    if (new Set(sample).size < sample.length) {
+      let cache = new Map();
+      let misses = 0;
+      normalizeRequestUrl = (raw, state) => {
+        if (!cache || typeof raw !== 'string') return normalizeOpenTabUrl(raw, state);
+        const cached = cache.get(raw);
+        if (cached !== undefined) {
+          misses = 0;
+          return cached;
+        }
+        const normalized = normalizeOpenTabUrl(raw, state);
+        if (++misses >= 32) cache = null;
+        else if (cache.size < 128) cache.set(raw, normalized);
+        return normalized;
+      };
+    }
+  }
   for (let index = 0; index < inputCount; index += 1) {
     const rawUrl = rawUrls[index];
     const rawLength = typeof rawUrl === 'string' ? rawUrl.length : 0;
@@ -141,7 +170,7 @@ function normalizeOpenTabsRequestUrls(rawUrls) {
     }
     payloadChars += rawLength;
 
-    const normalizedUrl = normalizeOpenTabUrl(rawUrl);
+    const normalizedUrl = normalizeRequestUrl(rawUrl, requestState);
     if (!normalizedUrl) {
       stats.invalid += 1;
       continue;
@@ -2073,9 +2102,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   
   return false;
-});
-
-chrome.action.onClicked.addListener(async (tab) => {
 });
 
 chrome.tabs.onCreated.addListener(async (tab) => {

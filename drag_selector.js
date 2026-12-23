@@ -123,66 +123,38 @@
 
         #listenerOptions = { capture: true, passive: false };
 
-        #boundHandlePointerDown = this.#handlePointerDown.bind(this);
         #boundHandlePointerMove;
-        #boundHandleMouseDown = this.#handleMouseDown.bind(this);
         #boundHandleMouseMove;
         #boundHandleMouseUp;
         #boundHandlePointerUp;
-        #boundHandleKeyDown = this.#handleKeyDown.bind(this);
-        #boundHandleKeyUp = this.#handleKeyUp.bind(this);
-        #boundHandleInteractionAbort = this.#handleInteractionAbort.bind(this);
-        #boundHandleVisibilityChange = this.#handleVisibilityChange.bind(this);
-        #boundHandleFocusChange = this.#handleFocusChange.bind(this);
-        #boundHandleEditableFocus = this.#handleEditableFocus.bind(this);
         #boundHandleWheel;
         #boundHandleViewportChange;
-        #boundHandlePointerCapture = this.#handlePointerCapture.bind(this);
         #boundHandleMouseOut;
         #boundHandleMouseOver;
 
-        constructor() {
-            this.#addEventListeners();
+        // The early, stable capture listeners call this only after a
+        // qualifying press. All original cancellation paths remain registered.
+        handleIdleEvent(event) {
+            switch (event.type) {
+                case 'pointerdown': return this.#handlePointerDown(event);
+                case 'mousedown': return this.#handleMouseDown(event);
+                case 'keydown': return this.#handleKeyDown(event);
+                case 'keyup': return this.#handleKeyUp(event);
+                case 'blur':
+                case 'focus': return this.#handleFocusChange(event);
+                case 'focusin': return this.#handleEditableFocus(event);
+                case 'gotpointercapture':
+                case 'lostpointercapture': return this.#handlePointerCapture(event);
+                case 'visibilitychange': return this.#handleVisibilityChange();
+                default: return this.#handleInteractionAbort();
+            }
         }
 
         destroy() {
-            this.#removeEventListeners();
             this.#abortDelayedOpen();
             const styleElement = document.querySelector(`style[${DragSelector.CONFIG.ATTRIBUTES.STYLE_OWNER}="true"]`);
             if (styleElement) styleElement.remove();
             this.#resetState();
-        }
-
-        #addEventListeners() {
-            // pointerdown은 mousedown보다 먼저 발생합니다. 이전 탭/창에서
-            // mouseup이 유실되어 남은 드래그 상태를 페이지의 새 포커스
-            // 기본 동작보다 먼저 해제하되, 이벤트 자체는 절대 차단하지 않습니다.
-            document.addEventListener('pointerdown', this.#boundHandlePointerDown, { capture: true, passive: true });
-            document.addEventListener('mousedown', this.#boundHandleMouseDown, this.#listenerOptions);
-            document.addEventListener('keydown', this.#boundHandleKeyDown, this.#listenerOptions);
-            document.addEventListener('keyup', this.#boundHandleKeyUp, this.#listenerOptions);
-            window.addEventListener('blur', this.#boundHandleFocusChange);
-            // 브라우저 창을 다시 활성화할 때 이전 창에서 끝나지 않은
-            // 포인터 시퀀스가 남아 있으면 첫 mousemove가 페이지 입력을
-            // 계속 가로챌 수 있습니다. 포커스 복귀도 새 시퀀스의 경계로
-            // 취급해 드래그 잠금과 보조키 상태를 정리합니다.
-            window.addEventListener('focus', this.#boundHandleFocusChange);
-            document.addEventListener('focusin', this.#boundHandleEditableFocus);
-            window.addEventListener('pagehide', this.#boundHandleInteractionAbort, true);
-            window.addEventListener('pageshow', this.#boundHandleInteractionAbort, true);
-            // Chromium/Edge의 Page Lifecycle freeze/resume은 일반적인
-            // focus/visibility 이벤트와 별도로 발생할 수 있습니다. 절전·동결
-            // 경계를 넘겨 이전 포인터 상태를 이어받지 않도록 즉시 정리합니다.
-            document.addEventListener('freeze', this.#boundHandleInteractionAbort, true);
-            document.addEventListener('resume', this.#boundHandleInteractionAbort, true);
-            window.addEventListener('pointercancel', this.#boundHandleInteractionAbort, true);
-            window.addEventListener('gotpointercapture', this.#boundHandlePointerCapture, { capture: true, passive: true });
-            // 사이트/브라우저가 포인터 캡처를 잃는 순간도 이전 제스처의
-            // 수명 종료로 취급합니다. 이벤트 자체는 변경하지 않습니다.
-            window.addEventListener('lostpointercapture', this.#boundHandlePointerCapture, { capture: true, passive: true });
-            window.addEventListener('dragstart', this.#boundHandleInteractionAbort, true);
-            window.addEventListener('dragend', this.#boundHandleInteractionAbort, true);
-            document.addEventListener('visibilitychange', this.#boundHandleVisibilityChange, true);
         }
 
         #attachGestureListeners() {
@@ -226,27 +198,6 @@
             window.removeEventListener('wheel', this.#boundHandleWheel, true);
             window.removeEventListener('scroll', this.#boundHandleViewportChange, true);
             window.removeEventListener('resize', this.#boundHandleViewportChange);
-        }
-
-        #removeEventListeners() {
-            document.removeEventListener('pointerdown', this.#boundHandlePointerDown, true);
-            document.removeEventListener('mousedown', this.#boundHandleMouseDown, this.#listenerOptions);
-            document.removeEventListener('keydown', this.#boundHandleKeyDown, this.#listenerOptions);
-            document.removeEventListener('keyup', this.#boundHandleKeyUp, this.#listenerOptions);
-            window.removeEventListener('blur', this.#boundHandleFocusChange);
-            window.removeEventListener('focus', this.#boundHandleFocusChange);
-            document.removeEventListener('focusin', this.#boundHandleEditableFocus);
-            window.removeEventListener('pagehide', this.#boundHandleInteractionAbort, true);
-            window.removeEventListener('pageshow', this.#boundHandleInteractionAbort, true);
-            document.removeEventListener('freeze', this.#boundHandleInteractionAbort, true);
-            document.removeEventListener('resume', this.#boundHandleInteractionAbort, true);
-            window.removeEventListener('pointercancel', this.#boundHandleInteractionAbort, true);
-            window.removeEventListener('gotpointercapture', this.#boundHandlePointerCapture, true);
-            window.removeEventListener('lostpointercapture', this.#boundHandlePointerCapture, true);
-            window.removeEventListener('dragstart', this.#boundHandleInteractionAbort, true);
-            window.removeEventListener('dragend', this.#boundHandleInteractionAbort, true);
-            window.removeEventListener('resize', this.#boundHandleViewportChange);
-            document.removeEventListener('visibilitychange', this.#boundHandleVisibilityChange, true);
         }
 
         #injectStyles() {
@@ -1255,15 +1206,56 @@
         return disabledSites.some(site => matchesHostnameRule(currentHostname, site));
     };
 
-    const initializeDragSelector = () => {
-        if (!window.dragSelectorInstance) {
-            window.dragSelectorInstance = new DragSelector();
+    // Preserve the original idle listener targets, order and capture/passive
+    // flags. One shared callback replaces per-page bound methods and the entire
+    // drag state until the first trusted modified primary press. Registering
+    // lifecycle hooks only after that press would change their event ordering.
+    const idleCapture = { capture: true, passive: false };
+    const idlePassiveCapture = { capture: true, passive: true };
+    let idleListenersInstalled = false;
+    let dragSelectorInstance;
+    const dispatchIdleEvent = event => {
+        if (!dragSelectorInstance) {
+            if (event.type !== 'mousedown' || !event.isTrusted || event.button !== 0 ||
+                event.buttons !== 1 || event.defaultPrevented ||
+                !(event.altKey || event.ctrlKey || event.shiftKey) || !document.body) return;
+            dragSelectorInstance = new DragSelector();
+            window.dragSelectorInstance = dragSelectorInstance;
         }
+        dragSelectorInstance.handleIdleEvent(event);
     };
-
+    const changeIdleListeners = method => {
+        document[method]('pointerdown', dispatchIdleEvent, idlePassiveCapture);
+        document[method]('mousedown', dispatchIdleEvent, idleCapture);
+        document[method]('keydown', dispatchIdleEvent, idleCapture);
+        document[method]('keyup', dispatchIdleEvent, idleCapture);
+        window[method]('blur', dispatchIdleEvent);
+        window[method]('focus', dispatchIdleEvent);
+        document[method]('focusin', dispatchIdleEvent);
+        window[method]('pagehide', dispatchIdleEvent, true);
+        window[method]('pageshow', dispatchIdleEvent, true);
+        document[method]('freeze', dispatchIdleEvent, true);
+        document[method]('resume', dispatchIdleEvent, true);
+        window[method]('pointercancel', dispatchIdleEvent, true);
+        window[method]('gotpointercapture', dispatchIdleEvent, idlePassiveCapture);
+        window[method]('lostpointercapture', dispatchIdleEvent, idlePassiveCapture);
+        window[method]('dragstart', dispatchIdleEvent, true);
+        window[method]('dragend', dispatchIdleEvent, true);
+        document[method]('visibilitychange', dispatchIdleEvent, true);
+    };
+    const initializeDragSelector = () => {
+        if (idleListenersInstalled) return;
+        changeIdleListeners('addEventListener');
+        idleListenersInstalled = true;
+    };
     const destroyDragSelector = () => {
-        if (!window.dragSelectorInstance) return;
-        window.dragSelectorInstance.destroy();
+        if (idleListenersInstalled) {
+            changeIdleListeners('removeEventListener');
+            idleListenersInstalled = false;
+        }
+        if (!dragSelectorInstance) return;
+        dragSelectorInstance.destroy();
+        dragSelectorInstance = undefined;
         delete window.dragSelectorInstance;
     };
 

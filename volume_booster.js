@@ -50,7 +50,9 @@
         for (let index = 0; index < roots.length; index += 1) {
             if (isCancelled()) return false;
             const root = roots[index];
-            if (!root?.isConnected || visited.has(root) || ![Node.DOCUMENT_NODE, Node.DOCUMENT_FRAGMENT_NODE, Node.ELEMENT_NODE].includes(root.nodeType)) continue;
+            if (!root?.isConnected || visited.has(root)) continue;
+            const nodeType = root.nodeType;
+            if (nodeType !== Node.DOCUMENT_NODE && nodeType !== Node.DOCUMENT_FRAGMENT_NODE && nodeType !== Node.ELEMENT_NODE) continue;
             visited.add(root);
             if (root.nodeType === Node.ELEMENT_NODE) {
                 collect(root);
@@ -296,13 +298,10 @@
             return context.state === 'running' ? context : null;
         }
 
-        #applyVolume(mediaElements, volume, context, allowNewSetup) {
-            for (const media of mediaElements) {
-                if (media.isConnected) {
-                    const audioComponents = this.#setup(media, allowNewSetup);
-                    audioComponents?.gainNode?.gain.setTargetAtTime(volume, context.currentTime, 0.05);
-                }
-            }
+        #applyVolume(media, volume, context, allowNewSetup) {
+            if (!media.isConnected) return;
+            const audioComponents = this.#setup(media, allowNewSetup);
+            audioComponents?.gainNode?.gain.setTargetAtTime(volume, context.currentTime, 0.05);
         }
 
         setDesiredActivation(isActivated, multiplier) {
@@ -327,7 +326,7 @@
             // later in a huge document. It must not depend on a cancellable scan.
             for (const mediaRef of this.#trackedMediaRefs) {
                 const media = mediaRef.deref();
-                if (media?.isConnected) this.#applyVolume([media], volume, context, false);
+                if (media?.isConnected) this.#applyVolume(media, volume, context, false);
             }
             this.#applyVolumeToDetachedMedia(volume, context);
             if (!isActivated) return true;
@@ -560,15 +559,19 @@
                 // Register before entering the discovered root, so mutations
                 // during a yielded scan are queued by the same observer.
                 if (shadowRoot) observeShadowRoot?.(shadowRoot);
-                let media = element.matches('video, audio') ? element : null;
-                if (!media && element.matches('source') && element.parentElement?.matches('video, audio')) {
+                // Most visited elements are not media. One selector test
+                // rejects them before any source/parent checks.
+                if (!element.matches('video, audio, source')) return;
+                let media = element;
+                if (element.matches('source')) {
                     media = element.parentElement;
+                    if (!media?.matches('video, audio')) return;
                 }
-                if (!media || processedMedia.has(media)) return;
+                if (processedMedia.has(media)) return;
                 processedMedia.add(media);
                 // Graph creation is part of the bounded scan as well; do not
                 // collect thousands of media and route them in one final task.
-                this.#applyVolume([media], this.#targetVolume, context, this.#allowNewSetup);
+                this.#applyVolume(media, this.#targetVolume, context, this.#allowNewSetup);
             }, isCancelled);
         }
 

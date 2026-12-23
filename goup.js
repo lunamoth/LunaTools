@@ -7,7 +7,8 @@
     // use Alt+Up need no suffix tables, strategy array or navigation classes.
     let handle;
     window.addEventListener('keydown', e => {
-        if (e.key !== 'ArrowUp' || e.repeat || !e.altKey || e.shiftKey || e.metaKey) return;
+        if (e.key !== 'ArrowUp' || e.repeat || !e.altKey || e.shiftKey || e.metaKey ||
+            !e.isTrusted || e.defaultPrevented || e.isComposing) return;
         handle ??= createHandler();
         handle(e);
     }, { passive: false, capture: true });

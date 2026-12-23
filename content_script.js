@@ -22,9 +22,14 @@ function lunaToolsIsProtectedInputEvent(event, { includeControls = false, includ
     const element = candidates.pop();
     if (!(element instanceof Element) || visited.has(element)) continue;
     visited.add(element);
-    const isButtonOrSlider = allowNonEditableControls && element.matches('input[type="button"], input[type="submit"], input[type="reset"], input[type="range"]');
-    const isProtectedInput = element.matches('input') && !isButtonOrSlider;
-    if (element.isContentEditable || isProtectedInput || element.matches('textarea, select, .CodeMirror, .codemirror, .monaco-editor, .ace_editor')) return true;
+    if (element.isContentEditable) return true;
+    if (allowNonEditableControls) {
+      if (element.matches('input') &&
+          !element.matches('input[type="button"], input[type="submit"], input[type="reset"], input[type="range"]')) return true;
+      if (element.matches('textarea, select, .CodeMirror, .codemirror, .monaco-editor, .ace_editor')) return true;
+    } else if (element.matches('input, textarea, select, .CodeMirror, .codemirror, .monaco-editor, .ace_editor')) {
+      return true;
+    }
     // Preserve focused-widget protection by default. Media shortcuts opt out while
     // retaining editable-input checks, including the real focus inside Shadow DOM.
     // Pointer gestures still use includeActiveElement:false for drag starting points.
@@ -344,12 +349,17 @@ async function lunaToolsWriteTextToClipboard(text) {
     );
   }
 
+  // Older browsers ignored the value argument of URLSearchParams.has().
+  // Detect support lazily, only when an actual single-value rule is checked.
+  let supportsSearchParameterValue;
   function includesSearchParameters(currentParams, expectedParams) {
     // The common one-parameter rule needs neither a set of keys nor a
     // mutable list of matches. Empty values still match any present value.
     if (expectedParams.size === 1) {
       const [key, value] = expectedParams.entries().next().value;
       if (value === '') return currentParams.has(key);
+      supportsSearchParameterValue ??= !new URLSearchParams('k=1').has('k', '2');
+      if (supportsSearchParameterValue) return currentParams.has(key, value);
       if (currentParams.size <= 16) return currentParams.getAll(key).includes(value);
       // Do not allocate an array containing every value of a large repeated key.
       for (const [currentKey, currentValue] of currentParams) {
