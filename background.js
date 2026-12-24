@@ -340,6 +340,9 @@ function isTargetBusinessDayUtc(date) {
     (month === 12 && (day === 25 || day === 26));
   if (isFixedTargetClosingDay) return false;
 
+  // Gregorian Easter is March 22–April 25, so Good Friday and Easter
+  // Monday can only fall in March or April. Skip calendar work otherwise.
+  if (month !== 3 && month !== 4) return true;
   const easterSunday = getGregorianEasterSundayUtc(date.getUTCFullYear());
   const daysFromEaster = Math.round((date.getTime() - easterSunday.getTime()) / ONE_DAY_MS);
   return daysFromEaster !== -2 && daysFromEaster !== 1;

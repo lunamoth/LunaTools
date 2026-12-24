@@ -4909,6 +4909,9 @@ document.addEventListener('DOMContentLoaded', function() {
       // A refinement may reuse only a complete result from that same array.
       // Never retain an old session database after a refresh.
       const sessionSearchResults = new WeakMap();
+      // Bound extra memory even for a 250,000-session database; never cache
+      // a partial index. A truncated result can still accelerate refinement.
+      const SESSION_SEARCH_INDEX_LIMIT = 8192;
       const selectSessionsForRender = (searchTerm) => {
         const limit = CONSTANTS.UI.SESSION_RENDER_LIMIT;
         const heap = [];
@@ -4963,10 +4966,19 @@ document.addEventListener('DOMContentLoaded', function() {
           return result;
         }
 
-        for (let index = 0; index < allSessions.length; index += 1) {
+        const previousIndices = previous?.indices && searchTerm.includes(previous.term)
+          ? previous.indices : null;
+        const scanCount = previousIndices ? previousIndices.length : allSessions.length;
+        let matchingIndices = searchTerm ? [] : null;
+        for (let position = 0; position < scanCount; position += 1) {
+          const index = previousIndices ? previousIndices[position] : position;
           const session = allSessions[index];
           if (!matchesSearch(session)) continue;
           matchCount += 1;
+          if (matchingIndices) {
+            if (matchingIndices.length < SESSION_SEARCH_INDEX_LIMIT) matchingIndices.push(index);
+            else matchingIndices = null; // Discard overflow; never refine a partial index.
+          }
 
           if (heap.length < limit) {
             heap.push({ session, index, timestamp: getSessionTimestamp(session) });
@@ -4990,7 +5002,7 @@ document.addEventListener('DOMContentLoaded', function() {
         heap.sort(compareSessionRenderEntries);
         const sessions = heap.map(entry => entry.session);
         const result = { sessions, matchCount };
-        sessionSearchResults.set(allSessions, { term: searchTerm, result });
+        sessionSearchResults.set(allSessions, { term: searchTerm, result, indices: matchingIndices });
         return result;
       };
 

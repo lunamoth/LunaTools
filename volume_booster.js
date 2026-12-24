@@ -338,7 +338,8 @@
         }
 
         #applyVolumeToDetachedMedia(volume, context) {
-            for (const mediaRef of Array.from(this.#pendingDetachedMediaRefs)) {
+            // This pass can only remove its current ref; no snapshot allocation is needed.
+            for (const mediaRef of this.#pendingDetachedMediaRefs) {
                 const mediaElement = mediaRef.deref();
                 if (!mediaElement) {
                     this.#pendingDetachedMediaRefs.delete(mediaRef);
@@ -561,7 +562,10 @@
                 if (shadowRoot) observeShadowRoot?.(shadowRoot);
                 // Most visited elements are not media. One selector test
                 // rejects them before any source/parent checks.
-                if (!element.matches('video, audio, source')) return;
+                // Keep native type matching (including namespace/case rules),
+                // but skip the selector engine for most non-media DOM tags.
+                const nameLength = element.localName.length;
+                if ((nameLength !== 5 && nameLength !== 6) || !element.matches('video, audio, source')) return;
                 let media = element;
                 if (element.matches('source')) {
                     media = element.parentElement;

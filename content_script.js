@@ -353,6 +353,9 @@ async function lunaToolsWriteTextToClipboard(text) {
   // Detect support lazily, only when an actual single-value rule is checked.
   let supportsSearchParameterValue;
   function includesSearchParameters(currentParams, expectedParams) {
+    // Every rule occurrence (including an empty-value wildcard) needs a
+    // distinct current parameter. Reject impossible counts before allocating.
+    if (expectedParams.size > currentParams.size) return false;
     // The common one-parameter rule needs neither a set of keys nor a
     // mutable list of matches. Empty values still match any present value.
     if (expectedParams.size === 1) {
@@ -550,18 +553,11 @@ async function lunaToolsWriteTextToClipboard(text) {
 
     const checkGeneration = ++siteSettingsCheckGeneration;
     siteSettingsRetryNeeded = false;
-    let currentUrl;
-    try {
-      currentUrl = new URL(window.location.href);
-      lastSiteSettingsHref = currentUrl.href;
-    } catch (_) {
-      if (checkGeneration === siteSettingsCheckGeneration) {
-        setSiteLockEnabled(false);
-      }
-      return false;
-    }
-
-    const checkedHref = currentUrl.href;
+    // location.href is already serialized by the browser. Preserve the fresh
+    // storage read and generation check, but do not construct a URL on pages
+    // with no lock/block rules.
+    const checkedHref = window.location.href;
+    lastSiteSettingsHref = checkedHref;
 
     let settingsRead = false;
     try {
@@ -582,6 +578,7 @@ async function lunaToolsWriteTextToClipboard(text) {
         return false;
       }
       // Only share derived values within this exact URL and settings snapshot.
+      const currentUrl = new URL(checkedHref);
       const comparison = { hostname: normalizeHostname(currentUrl.hostname) };
       if (Array.isArray(blockedSites) && blockedSites.some(rule => matchesBlockedSiteRule(currentUrl, rule, comparison))) {
         setSiteLockEnabled(false);
@@ -674,34 +671,9 @@ async function lunaToolsWriteTextToClipboard(text) {
       this.suppressNextContextMenu = false;
       this.startEvent = null;
 
-      this._bindEventHandlers();
-      this._initializeEventListeners();
-    }
-
-    _bindEventHandlers() {
-      this.handleMouseDown = this.handleMouseDown.bind(this);
+      // Motion is subscribed only during an accepted right-button press.
       this.handleMouseMove = this.handleMouseMove.bind(this);
-      this.handleMouseUp = this.handleMouseUp.bind(this);
-      this.handleContextMenu = this.handleContextMenu.bind(this);
-      this.handleBlur = this.handleBlur.bind(this);
-      this.handleLifecycleReset = this.handleLifecycleReset.bind(this);
-    }
-
-    _initializeEventListeners() {
       this.mouseMoveOptions = { capture: true, passive: true };
-      this.blurOptions = { capture: true, passive: true };
-      this.captureOptions = { capture: true };
-
-      window.addEventListener('mousedown', this.handleMouseDown, this.captureOptions);
-      window.addEventListener('mouseup', this.handleMouseUp, this.captureOptions);
-      window.addEventListener('contextmenu', this.handleContextMenu, this.captureOptions);
-      window.addEventListener('blur', this.handleBlur, this.blurOptions);
-      window.addEventListener('pagehide', this.handleLifecycleReset, this.blurOptions);
-      window.addEventListener('pageshow', this.handleLifecycleReset, this.blurOptions);
-      window.addEventListener('pointercancel', this.handleLifecycleReset, this.blurOptions);
-      document.addEventListener('visibilitychange', this.handleLifecycleReset, this.blurOptions);
-      document.addEventListener('freeze', this.handleLifecycleReset, this.blurOptions);
-      document.addEventListener('resume', this.handleLifecycleReset, this.blurOptions);
     }
 
     _resetPointerState() {
@@ -841,30 +813,42 @@ async function lunaToolsWriteTextToClipboard(text) {
       }
     }
 
-    destroy() {
-      window.removeEventListener('mousedown', this.handleMouseDown, this.captureOptions);
-      window.removeEventListener('mousemove', this.handleMouseMove, this.mouseMoveOptions);
-      window.removeEventListener('mouseup', this.handleMouseUp, this.captureOptions);
-      window.removeEventListener('contextmenu', this.handleContextMenu, this.captureOptions);
-      window.removeEventListener('blur', this.handleBlur, this.blurOptions);
-      window.removeEventListener('pagehide', this.handleLifecycleReset, this.blurOptions);
-      window.removeEventListener('pageshow', this.handleLifecycleReset, this.blurOptions);
-      window.removeEventListener('pointercancel', this.handleLifecycleReset, this.blurOptions);
-      document.removeEventListener('visibilitychange', this.handleLifecycleReset, this.blurOptions);
-      document.removeEventListener('freeze', this.handleLifecycleReset, this.blurOptions);
-      document.removeEventListener('resume', this.handleLifecycleReset, this.blurOptions);
-    }
   }
 
-  const userAgent = navigator.userAgent;
-  const browsersToDisableGesturesFor = [
-    "Edg/", "OPR/", "Whale/", "Vivaldi/"
-  ];
-  const shouldDisableGestures = browsersToDisableGesturesFor.some(browserIdentifier =>
-    userAgent.includes(browserIdentifier)
-  );
-  if (!shouldDisableGestures) {
-    new MouseGestureHandler();
+  // Keep the original event targets, phases and registration order, but build
+  // gesture state and its bound move callback only on a real candidate press.
+  // All other idle events have no state to reset or context menu to suppress.
+  if (!/Edg\/|OPR\/|Whale\/|Vivaldi\//.test(navigator.userAgent)) {
+    let mouseGesture;
+    const captureOptions = { capture: true };
+    const passiveCaptureOptions = { capture: true, passive: true };
+    const dispatchGesture = event => {
+      if (!mouseGesture) {
+        if (event.type !== 'mousedown' || !event.isTrusted ||
+            event.button !== MouseGestureHandler.RIGHT_MOUSE_BUTTON ||
+            event.buttons !== MouseGestureHandler.RIGHT_MOUSE_BUTTON_MASK ||
+            event.defaultPrevented || event.ctrlKey || event.altKey || event.shiftKey || event.metaKey) return;
+        mouseGesture = new MouseGestureHandler();
+      }
+
+      switch (event.type) {
+        case 'mousedown': mouseGesture.handleMouseDown(event); break;
+        case 'mouseup': mouseGesture.handleMouseUp(event); break;
+        case 'contextmenu': mouseGesture.handleContextMenu(event); break;
+        case 'blur': mouseGesture.handleBlur(event); break;
+        default: mouseGesture.handleLifecycleReset(event);
+      }
+    };
+    window.addEventListener('mousedown', dispatchGesture, captureOptions);
+    window.addEventListener('mouseup', dispatchGesture, captureOptions);
+    window.addEventListener('contextmenu', dispatchGesture, captureOptions);
+    window.addEventListener('blur', dispatchGesture, passiveCaptureOptions);
+    window.addEventListener('pagehide', dispatchGesture, passiveCaptureOptions);
+    window.addEventListener('pageshow', dispatchGesture, passiveCaptureOptions);
+    window.addEventListener('pointercancel', dispatchGesture, passiveCaptureOptions);
+    document.addEventListener('visibilitychange', dispatchGesture, passiveCaptureOptions);
+    document.addEventListener('freeze', dispatchGesture, passiveCaptureOptions);
+    document.addEventListener('resume', dispatchGesture, passiveCaptureOptions);
   }
 
   function createKeyboardNavigator() {

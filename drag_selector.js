@@ -424,7 +424,9 @@
                     }
                     const shadowRoot = element.shadowRoot;
                     if (shadowRoot) queue.push(shadowRoot);
-                    if (element.matches('a[href]')) {
+                    // A CSS type selector for a can only match a one-character local name.
+                    // Preserve native matching for HTML/SVG/XML and unusual casing.
+                    if (element.localName.length === 1 && element.matches('a[href]')) {
                         if (!this.#isLinkScanTaskUsable(task)) return task.links;
                         if (++candidateLinks > DragSelector.CONFIG.LIMITS.MAX_SCAN_LINKS) {
                             task.previewTruncated = true;
@@ -470,7 +472,9 @@
                     if (task.cancelled || task.error) return null;
                     const shadowRoot = element.shadowRoot;
                     if (shadowRoot) queue.push(shadowRoot);
-                    if (element.matches('a[href]')) {
+                    // A CSS type selector for a can only match a one-character local name.
+                    // Preserve native matching for HTML/SVG/XML and unusual casing.
+                    if (element.localName.length === 1 && element.matches('a[href]')) {
                         if (!this.#isLinkScanTaskUsable(task)) return null;
                         const url = this.#getLinkUrl(element);
                         if (url && ['http:', 'https:'].includes(url.protocol) &&
