@@ -668,14 +668,15 @@ document.addEventListener('DOMContentLoaded', function() {
             }
         }, true);
 
-        const escapeHtml = (value) => String(value ?? '').replace(/[&<>"'`]/g, (ch) => ({
+        const HTML_ESCAPE_VALUES = Object.freeze({
             '&': '&amp;',
             '<': '&lt;',
             '>': '&gt;',
             '"': '&quot;',
             "'": '&#39;',
             '`': '&#96;'
-        }[ch]));
+        });
+        const escapeHtml = (value) => String(value ?? '').replace(/[&<>"'`]/g, ch => HTML_ESCAPE_VALUES[ch]);
 
         const OPENABLE_URL_PROTOCOLS = new Set(['http:', 'https:']);
         const URL_CONTROL_CHARACTER_REGEX = /[\u0000-\u001F\u007F]/u;
@@ -831,7 +832,9 @@ document.addEventListener('DOMContentLoaded', function() {
                 let lastYieldAt = performance.now();
                 if (descending) {
                     for (let i = 0, j = runLength - 1; i < j; i++, j--) {
-                        [urls[i], urls[j]] = [urls[j], urls[i]];
+                        const entry = urls[i];
+                        urls[i] = urls[j];
+                        urls[j] = entry;
                         if ((++operations & 2047) === 0 && performance.now() - lastYieldAt >= 12) {
                             await new Promise(resolve => setTimeout(resolve, 0));
                             if (isCancelled()) return;
@@ -876,7 +879,9 @@ document.addEventListener('DOMContentLoaded', function() {
                             }
                         }
                     }
-                    [urls, buffer] = [buffer, urls];
+                    const previousBuffer = urls;
+                    urls = buffer;
+                    buffer = previousBuffer;
                 }
 
                 if (isCancelled()) return;
@@ -980,7 +985,9 @@ document.addEventListener('DOMContentLoaded', function() {
                     while (index > 0) {
                         const parent = Math.floor((index - 1) / 2);
                         if (compareEntries(urls[index], urls[parent]) <= 0) break;
-                        [urls[index], urls[parent]] = [urls[parent], urls[index]];
+                        const entry = urls[index];
+                        urls[index] = urls[parent];
+                        urls[parent] = entry;
                         index = parent;
                     }
                 } else if (collator.compare(normalizedUrl, urls[0].url) < 0) {
@@ -995,7 +1002,9 @@ document.addEventListener('DOMContentLoaded', function() {
                         if (left < urls.length && compareEntries(urls[left], urls[worst]) > 0) worst = left;
                         if (right < urls.length && compareEntries(urls[right], urls[worst]) > 0) worst = right;
                         if (worst === index) break;
-                        [urls[index], urls[worst]] = [urls[worst], urls[index]];
+                        const entry = urls[index];
+                        urls[index] = urls[worst];
+                        urls[worst] = entry;
                         index = worst;
                     }
                 }
@@ -4914,6 +4923,29 @@ document.addEventListener('DOMContentLoaded', function() {
       const SESSION_SEARCH_INDEX_LIMIT = 8192;
       const selectSessionsForRender = (searchTerm) => {
         const limit = CONSTANTS.UI.SESSION_RENDER_LIMIT;
+        const previous = sessionSearchResults.get(allSessions);
+        // Exact hits need neither heap storage nor scan/comparator closures.
+        if (previous?.term === searchTerm) return previous.result;
+        const refinesPrevious = previous && searchTerm.includes(previous.term);
+
+        const matchesSearch = (session) => {
+          if (!searchTerm) return true;
+          if (session.name.toLowerCase().includes(searchTerm)) return true;
+          for (const tab of session.tabs) {
+            if (tab.url.toLowerCase().includes(searchTerm) ||
+                (tab.title && tab.title.toLowerCase().includes(searchTerm))) return true;
+          }
+          return false;
+        };
+
+        if (refinesPrevious && previous.result.matchCount <= limit) {
+          // Filtering preserves pin/date/storage order, even for equal dates.
+          const sessions = previous.result.sessions.filter(matchesSearch);
+          const result = { sessions, matchCount: sessions.length };
+          sessionSearchResults.set(allSessions, { term: searchTerm, result });
+          return result;
+        }
+
         const heap = [];
         let matchCount = 0;
 
@@ -4927,7 +4959,9 @@ document.addEventListener('DOMContentLoaded', function() {
           while (index > 0) {
             const parent = Math.floor((index - 1) / 2);
             if (!isWorse(heap[index], heap[parent])) break;
-            [heap[parent], heap[index]] = [heap[index], heap[parent]];
+            const entry = heap[index];
+            heap[index] = heap[parent];
+            heap[parent] = entry;
             index = parent;
           }
         };
@@ -4940,34 +4974,15 @@ document.addEventListener('DOMContentLoaded', function() {
             if (left < heap.length && isWorse(heap[left], heap[worst])) worst = left;
             if (right < heap.length && isWorse(heap[right], heap[worst])) worst = right;
             if (worst === index) break;
-            [heap[index], heap[worst]] = [heap[worst], heap[index]];
+            const entry = heap[index];
+            heap[index] = heap[worst];
+            heap[worst] = entry;
             index = worst;
           }
         };
 
-        const matchesSearch = (session) => {
-          if (!searchTerm) return true;
-          if (session.name.toLowerCase().includes(searchTerm)) return true;
-          return session.tabs.some(tab =>
-            tab.url.toLowerCase().includes(searchTerm) ||
-            (tab.title && tab.title.toLowerCase().includes(searchTerm))
-          );
-        };
-
-        const previous = sessionSearchResults.get(allSessions);
-        // An exact repeat can reuse the count even for a truncated result.
         // A refined query must see every previous match, including hidden rows.
-        if (previous?.term === searchTerm) return previous.result;
-        if (previous && previous.result.matchCount <= limit && searchTerm.includes(previous.term)) {
-          // Filtering preserves pin/date/storage order, even for equal dates.
-          const sessions = previous.result.sessions.filter(matchesSearch);
-          const result = { sessions, matchCount: sessions.length };
-          sessionSearchResults.set(allSessions, { term: searchTerm, result });
-          return result;
-        }
-
-        const previousIndices = previous?.indices && searchTerm.includes(previous.term)
-          ? previous.indices : null;
+        const previousIndices = refinesPrevious && previous.indices ? previous.indices : null;
         const scanCount = previousIndices ? previousIndices.length : allSessions.length;
         let matchingIndices = searchTerm ? [] : null;
         for (let position = 0; position < scanCount; position += 1) {

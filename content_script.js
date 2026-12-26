@@ -16,7 +16,8 @@ function lunaToolsIsProtectedInputEvent(event, { includeControls = false, includ
   if (String(document.designMode).toLowerCase() === 'on') return true;
   const candidates = typeof event.composedPath === 'function' ? event.composedPath() : [];
   candidates.push(event.target);
-  if (includeActiveElement) candidates.push(document.activeElement);
+  const activeElement = includeActiveElement ? document.activeElement : null;
+  if (includeActiveElement) candidates.push(activeElement);
   const visited = new Set();
   while (candidates.length) {
     const element = candidates.pop();
@@ -33,7 +34,7 @@ function lunaToolsIsProtectedInputEvent(event, { includeControls = false, includ
     // Preserve focused-widget protection by default. Media shortcuts opt out while
     // retaining editable-input checks, including the real focus inside Shadow DOM.
     // Pointer gestures still use includeActiveElement:false for drag starting points.
-    if (!allowNonEditableControls && includeActiveElement && element instanceof HTMLElement && element.tabIndex >= 0 && (element === document.activeElement || element.matches(':focus'))) return true;
+    if (!allowNonEditableControls && includeActiveElement && element instanceof HTMLElement && element.tabIndex >= 0 && (element === activeElement || element.matches(':focus'))) return true;
     const editableValue = element.getAttribute('contenteditable');
     if (editableValue !== null && editableValue.toLowerCase() !== 'false') return true;
     const roleValue = element.getAttribute('role');
@@ -96,13 +97,18 @@ function lunaToolsGetAccessibleShadowRoot(element) {
   // attachShadow() also supports ordinary HTML hosts such as div and span.
   // Limit bridge calls to possible hosts (including custom elements) rather
   // than excluding closed players embedded in ordinary HTML containers.
-  const localName = String(element.localName || '');
-  if (!localName.includes('-') && !element.hasAttribute('is')) {
+  const rawLocalName = element.localName;
+  // HTMLFormElement named properties can mask inherited DOM properties.
+  // Keep the original coercion for that rare case.
+  const localName = typeof rawLocalName === 'string' ? rawLocalName : String(rawLocalName || '');
+  // Common HTML hosts (div/span etc.) need no native attribute lookup.
+  // Preserve custom/built-in hosts.
+  if (!localName.includes('-')) {
     lunaToolsStandardShadowHosts ??= new Set([
       'article', 'aside', 'blockquote', 'body', 'div', 'footer', 'h1', 'h2', 'h3',
       'h4', 'h5', 'h6', 'header', 'main', 'nav', 'p', 'section', 'span'
     ]);
-    if (!lunaToolsStandardShadowHosts.has(localName)) return null;
+    if (!lunaToolsStandardShadowHosts.has(localName) && !element.hasAttribute('is')) return null;
   }
 
   try {
@@ -239,580 +245,593 @@ async function lunaToolsWriteTextToClipboard(text) {
 (async () => {
   'use strict';
 
-  function normalizeHostname(value) {
-    return String(value || '').trim().toLowerCase().replace(/\.+$/, '');
-  }
-
-  function isLikelyHostRule(entry, allowSingleLabel = false) {
-    let normalizedEntry = entry;
-    const authority = entry.split(/[/?#]/u, 1)[0];
-    // Brackets distinguish IPv6 hosts from free-text URL keywords.
-    if (/^\[[0-9a-f:.]+\](?::\d+)?$/i.test(authority)) return true;
-    // URL.hostname은 국제화 도메인을 ASCII로 반환합니다. 같은 URL 파서로
-    // 호스트 부분을 먼저 정규화하되 기존 ASCII 규칙·키워드 판별은 유지합니다.
-    if (/[^\x00-\x7F]/u.test(authority)) {
-      if (/[\s@\\]/u.test(authority)) return false;
-      try {
-        const parsed = new URL(`https://${authority}`);
-        if (!parsed.hostname || parsed.username || parsed.password) return false;
-        normalizedEntry = parsed.host + entry.slice(authority.length);
-      } catch (_) {
-        return false;
-      }
+  // Subframes still receive the gesture and media shortcuts, but they never
+  // run the top-frame site lock/block logic. Do not allocate its state,
+  // rule caches or helper closures in every advertising/player iframe.
+  function initializeTopFrameSiteSettings() {
+    function normalizeHostname(value) {
+      return String(value || '').trim().toLowerCase().replace(/\.+$/, '');
     }
 
-    return (
-      /^[a-z0-9.-]+(?::\d+)?(?:[/?#].*)?$/i.test(normalizedEntry) &&
-      (
-        allowSingleLabel ||
-        // Dots in paths, queries and fragments are not hostname labels.
-        normalizedEntry.split(/[/?#]/u, 1)[0].includes('.') ||
-        /^localhost(?::|[/?#]|$)/i.test(normalizedEntry) ||
-        /^\d{1,3}(?:\.\d{1,3}){3}(?::|[/?#]|$)/.test(normalizedEntry)
-      )
-    );
-  }
-
-  function getExplicitRulePort(entry, hasHttpScheme) {
-    const withoutScheme = hasHttpScheme ? entry.replace(/^https?:\/\//i, '') : entry;
-    const authority = withoutScheme.split(/[/\\?#]/u, 1)[0];
-    // URL accepts leading zeros and omits an explicit default port. The
-    // parsed URL already validated the port value before we reach this helper.
-    const portMatch = authority.match(/:(\d+)$/u);
-    return portMatch ? String(Number(portMatch[1])) : '';
-  }
-
-  function getEffectiveUrlPort(url) {
-    if (url.port) return url.port;
-    if (url.protocol === 'http:') return '80';
-    if (url.protocol === 'https:') return '443';
-    return '';
-  }
-
-  // Preserve fresh storage reads, but reuse deterministic URL parsing across SPA navigation.
-  // Two bounded caches keep lock and block interpretation separate.
-  const siteRuleParseCaches = [];
-  let siteKeywordCache;
-  function parseSiteRule(rawRule, { allowPath = false } = {}) {
-    const entry = String(rawRule || '').trim();
-    const cache = siteRuleParseCaches[allowPath ? 1 : 0] ??= new Map();
-    const cached = cache.get(entry);
-    if (cached !== undefined) return cached; // null is a cached keyword, too.
-    const result = parseSiteRuleUncached(entry, allowPath);
-    // Keep the first rules hot across same-document navigations. Clearing
-    // on overflow causes cyclic misses on every pass over 257+ rules.
-    if (cache.size < 256) cache.set(entry, result);
-    return result;
-  }
-
-  function parseSiteRuleUncached(entry, allowPath) {
-    if (!entry) return null;
-
-    const hasHttpScheme = /^https?:\/\//i.test(entry);
-    // The lock field accepts hostnames. In the block field, a bare word is a keyword.
-    if (!hasHttpScheme && !isLikelyHostRule(entry, !allowPath)) return null;
-
-    try {
-      const parsed = new URL(hasHttpScheme ? entry : `https://${entry}`);
-      const hostname = normalizeHostname(parsed.hostname);
-      if (!hostname) return null;
-
-      const pathname = allowPath && parsed.pathname && parsed.pathname !== '/'
-        ? parsed.pathname.replace(/\/+$/, '')
-        : '';
-
-      return {
-        hostname,
-        protocol: hasHttpScheme ? parsed.protocol : '',
-        port: getExplicitRulePort(entry, hasHttpScheme),
-        literalPathQueryHash: parsed.pathname + parsed.search + parsed.hash,
-        pathname,
-        search: allowPath ? parsed.search : '',
-        hash: allowPath && parsed.hash ? parsed.hash.replace(/\/+$/, '') : ''
-      };
-    } catch (_) {
-      return null;
-    }
-  }
-
-  // Both operands are already normalized by the URL check and rule parser.
-  function matchesHostnameRule(hostname, rule) {
-    return Boolean(rule) && (hostname === rule || hostname.endsWith(`.${rule}`));
-  }
-
-  function matchesLockedSiteRule(currentUrl, rawRule, comparison) {
-    const rule = parseSiteRule(rawRule);
-    return Boolean(
-      rule &&
-      matchesHostnameRule(comparison.hostname, rule.hostname) &&
-      (!rule.port || getEffectiveUrlPort(currentUrl) === rule.port)
-    );
-  }
-
-  // Older browsers ignored the value argument of URLSearchParams.has().
-  // Detect support lazily, only when an actual single-value rule is checked.
-  let supportsSearchParameterValue;
-  function includesSearchParameters(currentParams, expectedParams) {
-    // Every rule occurrence (including an empty-value wildcard) needs a
-    // distinct current parameter. Reject impossible counts before allocating.
-    if (expectedParams.size > currentParams.size) return false;
-    // The common one-parameter rule needs neither a set of keys nor a
-    // mutable list of matches. Empty values still match any present value.
-    if (expectedParams.size === 1) {
-      const [key, value] = expectedParams.entries().next().value;
-      if (value === '') return currentParams.has(key);
-      supportsSearchParameterValue ??= !new URLSearchParams('k=1').has('k', '2');
-      if (supportsSearchParameterValue) return currentParams.has(key, value);
-      if (currentParams.size <= 16) return currentParams.getAll(key).includes(value);
-      // Do not allocate an array containing every value of a large repeated key.
-      for (const [currentKey, currentValue] of currentParams) {
-        if (currentKey === key && currentValue === value) return true;
-      }
-      return false;
-    }
-
-    // Small query strings are cheaper with native getAll() than with nested
-    // Maps. Use the bounded original algorithm for the common case.
-    if (currentParams.size <= 16 && expectedParams.size <= 16) {
-      for (const key of new Set(expectedParams.keys())) {
-        const unmatched = currentParams.getAll(key);
-        let wildcards = 0;
-        for (const value of expectedParams.getAll(key)) {
-          if (value === '') { wildcards++; continue; }
-          const index = unmatched.indexOf(value);
-          if (index === -1) return false;
-          unmatched.splice(index, 1);
+    function isLikelyHostRule(entry, allowSingleLabel = false) {
+      let normalizedEntry = entry;
+      const authority = entry.split(/[/?#]/u, 1)[0];
+      // Brackets distinguish IPv6 hosts from free-text URL keywords.
+      if (/^\[[0-9a-f:.]+\](?::\d+)?$/i.test(authority)) return true;
+      // URL.hostname은 국제화 도메인을 ASCII로 반환합니다. 같은 URL 파서로
+      // 호스트 부분을 먼저 정규화하되 기존 ASCII 규칙·키워드 판별은 유지합니다.
+      if (/[^\x00-\x7F]/u.test(authority)) {
+        if (/[\s@\\]/u.test(authority)) return false;
+        try {
+          const parsed = new URL(`https://${authority}`);
+          if (!parsed.hostname || parsed.username || parsed.password) return false;
+          normalizedEntry = parsed.host + entry.slice(authority.length);
+        } catch (_) {
+          return false;
         }
-        if (unmatched.length < wildcards) return false;
       }
-      return true;
+
+      return (
+        /^[a-z0-9.-]+(?::\d+)?(?:[/?#].*)?$/i.test(normalizedEntry) &&
+        (
+          allowSingleLabel ||
+          // Dots in paths, queries and fragments are not hostname labels.
+          normalizedEntry.split(/[/?#]/u, 1)[0].includes('.') ||
+          /^localhost(?::|[/?#]|$)/i.test(normalizedEntry) ||
+          /^\d{1,3}(?:\.\d{1,3}){3}(?::|[/?#]|$)/.test(normalizedEntry)
+        )
+      );
     }
 
-    // Group required values once, and count only current keys used by the
-    // rule. This preserves wildcard and duplicate-key multiplicity without
-    // repeated getAll(), indexOf() and splice() scans on long query strings.
-    const required = new Map();
-    for (const [key, value] of expectedParams) {
-      let entry = required.get(key);
-      if (!entry) {
-        entry = { total: 0, available: 0, values: new Map() };
-        required.set(key, entry);
-      }
-      entry.total++;
-      if (value !== '') entry.values.set(value, (entry.values.get(value) || 0) + 1);
-    }
-    for (const [key, value] of currentParams) {
-      const entry = required.get(key);
-      if (!entry) continue;
-      entry.available++;
-      const remaining = entry.values.get(value);
-      if (remaining === 1) entry.values.delete(value);
-      else if (remaining > 1) entry.values.set(value, remaining - 1);
-    }
-    for (const entry of required.values()) {
-      if (entry.available < entry.total || entry.values.size !== 0) return false;
-    }
-    return true;
-  }
-
-  function normalizeUrlEscapes(text) {
-    return text.includes('%') ? text.replace(/%[0-9a-f]{2}/gi, escape => escape.toUpperCase()) : text;
-  }
-
-  function matchesBlockedSiteRule(currentUrl, rawRule, comparison) {
-    const ruleText = String(rawRule || '').trim();
-    if (!ruleText) return false;
-
-    const structuredRule = parseSiteRule(ruleText, { allowPath: true });
-    if (!structuredRule) {
-      if (currentUrl.href.includes(ruleText)) return true;
-      if (!/[^\x21-\x7e]|%[0-9a-f]{2}/i.test(ruleText)) return false;
-
-      // Compare the visible keyword with its UTF-8 spelling in the URL. Keep
-      // reserved delimiters and existing escapes intact (e.g. %2F is not /).
-      siteKeywordCache ??= new Map();
-      let keyword = siteKeywordCache.get(ruleText);
-      if (keyword === undefined) {
-        keyword = normalizeUrlEscapes(ruleText.replace(/[^\x21-\x7e]+/gu,
-          part => encodeURIComponent(part.toWellFormed())));
-        if (siteKeywordCache.size < 256) siteKeywordCache.set(ruleText, keyword);
-      }
-      comparison.href ??= normalizeUrlEscapes(currentUrl.href);
-      if (comparison.href.includes(keyword)) return true;
-      // Only form-style query strings use a literal plus to represent a space.
-      if (!keyword.includes('%20') || !currentUrl.search.includes('+')) return false;
-      if (comparison.formHref === undefined) {
-        const formUrl = new URL(currentUrl.href);
-        formUrl.search = currentUrl.search.replace(/\+/g, '%20');
-        comparison.formHref = normalizeUrlEscapes(formUrl.href);
-      }
-      return comparison.formHref.includes(keyword);
+    function getExplicitRulePort(entry, hasHttpScheme) {
+      const withoutScheme = hasHttpScheme ? entry.replace(/^https?:\/\//i, '') : entry;
+      const authority = withoutScheme.split(/[/\\?#]/u, 1)[0];
+      // URL accepts leading zeros and omits an explicit default port. The
+      // parsed URL already validated the port value before we reach this helper.
+      const portMatch = authority.match(/:(\d+)$/u);
+      return portMatch ? String(Number(portMatch[1])) : '';
     }
 
-    if (!matchesHostnameRule(comparison.hostname, structuredRule.hostname)) {
-      return false;
+    function getEffectiveUrlPort(url) {
+      if (url.port) return url.port;
+      if (url.protocol === 'http:') return '80';
+      if (url.protocol === 'https:') return '443';
+      return '';
     }
 
-    if (structuredRule.protocol && currentUrl.protocol !== structuredRule.protocol) {
-      return false;
+    // Preserve fresh storage reads, but reuse deterministic URL parsing across SPA navigation.
+    // Two bounded caches keep lock and block interpretation separate.
+    const siteRuleParseCaches = [];
+    let siteKeywordCache;
+    function parseSiteRule(rawRule, { allowPath = false } = {}) {
+      const entry = String(rawRule || '').trim();
+      const cache = siteRuleParseCaches[allowPath ? 1 : 0] ??= new Map();
+      const cached = cache.get(entry);
+      if (cached !== undefined) return cached; // null is a cached keyword, too.
+      const result = parseSiteRuleUncached(entry, allowPath);
+      // Keep the first rules hot across same-document navigations. Clearing
+      // on overflow causes cyclic misses on every pass over 257+ rules.
+      if (cache.size < 256) cache.set(entry, result);
+      return result;
     }
 
-    if (structuredRule.port && getEffectiveUrlPort(currentUrl) !== structuredRule.port) {
-      return false;
-    }
+    function parseSiteRuleUncached(entry, allowPath) {
+      if (!entry) return null;
 
-    // 호스트·스킴·포트를 확인한 뒤 탐색 경로에서 연속된 접두사를 비교합니다.
-    // /board-view, ?v=abcdef, #part1처럼 뒤에 글자가 더 있어도 차단합니다.
-    // 위의 호스트·스킴·포트 검사는 먼저 통과해야 하므로 다른 도메인을
-    // 단순 부분 문자열만으로 차단하지 않습니다. 그 밖의 경우 기존의
-    // 경로 경계·쿼리 순서 무관 매칭을 그대로 사용합니다.
-    comparison.pathQueryHash ??= normalizeUrlEscapes(currentUrl.pathname + currentUrl.search + currentUrl.hash);
-    if (comparison.pathQueryHash.startsWith(structuredRule.normalizedPrefix ??= normalizeUrlEscapes(structuredRule.literalPathQueryHash))) {
-      return true;
-    }
+      const hasHttpScheme = /^https?:\/\//i.test(entry);
+      // The lock field accepts hostnames. In the block field, a bare word is a keyword.
+      if (!hasHttpScheme && !isLikelyHostRule(entry, !allowPath)) return null;
 
-    if (structuredRule.pathname) {
-      const currentPath = comparison.path ??= normalizeUrlEscapes(currentUrl.pathname.replace(/\/+$/, '') || '/');
-      const expectedPath = structuredRule.normalizedPath ??= normalizeUrlEscapes(structuredRule.pathname);
-      if (currentPath !== expectedPath && !currentPath.startsWith(`${expectedPath}/`)) {
-        return false;
-      }
-    }
+      try {
+        const parsed = new URL(hasHttpScheme ? entry : `https://${entry}`);
+        const hostname = normalizeHostname(parsed.hostname);
+        if (!hostname) return null;
 
-    // A blocked URL rule describes a URL prefix/keyword. Extra query
-    // parameters (including a different order) must not bypass the rule.
-    if (structuredRule.search) {
-      comparison.params ??= new URLSearchParams(currentUrl.search);
-      // The expected parameters are read-only; each comparison still
-      // builds its own mutable matching state.
-      const expectedParams = structuredRule.expectedParams ??= new URLSearchParams(structuredRule.search);
-      if (!includesSearchParameters(comparison.params, expectedParams)) return false;
-    }
+        const pathname = allowPath && parsed.pathname && parsed.pathname !== '/'
+          ? parsed.pathname.replace(/\/+$/, '')
+          : '';
 
-    if (structuredRule.hash) {
-      const currentHash = comparison.hash ??= normalizeUrlEscapes(currentUrl.hash.replace(/\/+$/, ''));
-      const expectedHash = structuredRule.normalizedHash ??= normalizeUrlEscapes(structuredRule.hash);
-      if (currentHash !== expectedHash && !currentHash.startsWith(`${expectedHash}/`)) {
-        return false;
-      }
-    }
-
-    return true;
-  }
-
-  const SITE_SETTINGS_RECHECK_INTERVAL_MS = 1000;
-  let siteSettingsUnloadHandler = null;
-  let siteSettingsRecheckerInitialized = false;
-  let lastSiteSettingsHref = '';
-  let siteSettingsCheckGeneration = 0;
-  let siteSettingsRetryNeeded = false;
-  let siteSettingsHasRules = false;
-  let siteSettingsFallbackTimer = null;
-  let siteSettingsNavigationSupported = false;
-  function syncSiteSettingsFallback() {
-    const needed = siteSettingsRetryNeeded || (!siteSettingsNavigationSupported && siteSettingsHasRules);
-    if (needed && siteSettingsFallbackTimer === null) {
-      siteSettingsFallbackTimer = setInterval(recheckSiteSettingsIfNeeded, SITE_SETTINGS_RECHECK_INTERVAL_MS);
-    } else if (!needed && siteSettingsFallbackTimer !== null) {
-      clearInterval(siteSettingsFallbackTimer);
-      siteSettingsFallbackTimer = null;
-    }
-  }
-  function recheckSiteSettingsIfNeeded() {
-    if (window.location.href !== lastSiteSettingsHref || siteSettingsRetryNeeded) {
-      void applySiteSettingsAndCheckIfBlocked();
-    }
-  }
-
-  function isCurrentSiteSettingsCheck(checkGeneration, checkedHref) {
-    return checkGeneration === siteSettingsCheckGeneration && window.location.href === checkedHref;
-  }
-
-  function setSiteLockEnabled(isEnabled) {
-    if (isEnabled) {
-      if (!siteSettingsUnloadHandler) {
-        siteSettingsUnloadHandler = (event) => {
-          event.preventDefault();
-          event.returnValue = '';
+        return {
+          hostname,
+          protocol: hasHttpScheme ? parsed.protocol : '',
+          port: getExplicitRulePort(entry, hasHttpScheme),
+          literalPathQueryHash: parsed.pathname + parsed.search + parsed.hash,
+          pathname,
+          search: allowPath ? parsed.search : '',
+          hash: allowPath && parsed.hash ? parsed.hash.replace(/\/+$/, '') : ''
         };
-        window.addEventListener('beforeunload', siteSettingsUnloadHandler);
+      } catch (_) {
+        return null;
       }
-      return;
     }
 
-    if (siteSettingsUnloadHandler) {
-      window.removeEventListener('beforeunload', siteSettingsUnloadHandler);
-      siteSettingsUnloadHandler = null;
-    }
-  }
-
-  async function applySiteSettingsAndCheckIfBlocked() {
-    if (window.self !== window.top) {
-      return false;
+    // Both operands are already normalized by the URL check and rule parser.
+    function matchesHostnameRule(hostname, rule) {
+      return Boolean(rule) && (hostname === rule || hostname.endsWith(`.${rule}`));
     }
 
-    const checkGeneration = ++siteSettingsCheckGeneration;
-    siteSettingsRetryNeeded = false;
-    // location.href is already serialized by the browser. Preserve the fresh
-    // storage read and generation check, but do not construct a URL on pages
-    // with no lock/block rules.
-    const checkedHref = window.location.href;
-    lastSiteSettingsHref = checkedHref;
+    function matchesLockedSiteRule(currentUrl, rawRule, comparison) {
+      const rule = parseSiteRule(rawRule);
+      return Boolean(
+        rule &&
+        matchesHostnameRule(comparison.hostname, rule.hostname) &&
+        (!rule.port || getEffectiveUrlPort(currentUrl) === rule.port)
+      );
+    }
 
-    let settingsRead = false;
-    try {
-      const { lockedSites = [], blockedSites = [] } = await chrome.storage.sync.get(['lockedSites', 'blockedSites']);
-      settingsRead = true;
-
-      // A storage read can finish after an SPA navigation or a newer settings check.
-      // Never apply a result that was calculated for an earlier URL/state.
-      if (!isCurrentSiteSettingsCheck(checkGeneration, checkedHref)) {
-        if (checkGeneration === siteSettingsCheckGeneration) recheckSiteSettingsIfNeeded();
+    // Older browsers ignored the value argument of URLSearchParams.has().
+    // Detect support lazily, only when an actual single-value rule is checked.
+    let supportsSearchParameterValue;
+    function includesSearchParameters(currentParams, expectedParams) {
+      // Every rule occurrence (including an empty-value wildcard) needs a
+      // distinct current parameter. Reject impossible counts before allocating.
+      if (expectedParams.size > currentParams.size) return false;
+      // The common one-parameter rule needs neither a set of keys nor a
+      // mutable list of matches. Empty values still match any present value.
+      if (expectedParams.size === 1) {
+        const [key, value] = expectedParams.entries().next().value;
+        if (value === '') return currentParams.has(key);
+        supportsSearchParameterValue ??= !new URLSearchParams('k=1').has('k', '2');
+        if (supportsSearchParameterValue) return currentParams.has(key, value);
+        if (currentParams.size <= 16) return currentParams.getAll(key).includes(value);
+        // Do not allocate an array containing every value of a large repeated key.
+        for (const [currentKey, currentValue] of currentParams) {
+          if (currentKey === key && currentValue === value) return true;
+        }
         return false;
       }
 
-      siteSettingsHasRules = Boolean((Array.isArray(lockedSites) && lockedSites.length) ||
-        (Array.isArray(blockedSites) && blockedSites.length));
-      if (!siteSettingsHasRules) {
-        setSiteLockEnabled(false);
-        return false;
-      }
-      // Only share derived values within this exact URL and settings snapshot.
-      const currentUrl = new URL(checkedHref);
-      const comparison = { hostname: normalizeHostname(currentUrl.hostname) };
-      if (Array.isArray(blockedSites) && blockedSites.some(rule => matchesBlockedSiteRule(currentUrl, rule, comparison))) {
-        setSiteLockEnabled(false);
-        window.location.replace('about:blank');
+      // Small query strings are cheaper with native getAll() than with nested
+      // Maps. Use the bounded original algorithm for the common case.
+      if (currentParams.size <= 16 && expectedParams.size <= 16) {
+        for (const key of new Set(expectedParams.keys())) {
+          const unmatched = currentParams.getAll(key);
+          let wildcards = 0;
+          for (const value of expectedParams.getAll(key)) {
+            if (value === '') { wildcards++; continue; }
+            const index = unmatched.indexOf(value);
+            if (index === -1) return false;
+            unmatched.splice(index, 1);
+          }
+          if (unmatched.length < wildcards) return false;
+        }
         return true;
       }
 
-      const shouldLock = Array.isArray(lockedSites) && lockedSites.some(rule => matchesLockedSiteRule(currentUrl, rule, comparison));
-      setSiteLockEnabled(shouldLock);
-    } catch (e) {
-      // 설정 조회가 실패했을 때 이전 검사에서 등록한 beforeunload 잠금이 남으면
-      // 사용자가 잠금을 해제했는데도 페이지 이동/닫기가 계속 방해될 수 있습니다.
-      // 현재 URL/검사 세대가 여전히 유효할 때만 fail-safe로 해제합니다.
-      if (isCurrentSiteSettingsCheck(checkGeneration, checkedHref)) {
-        setSiteLockEnabled(false);
-        // 읽기 오류가 해소되면 같은 페이지에서도 설정이 다시 적용되어야 합니다.
-        siteSettingsRetryNeeded = !settingsRead && Boolean(chrome.runtime?.id);
-      }
-    } finally {
-      if (checkGeneration === siteSettingsCheckGeneration) syncSiteSettingsFallback();
-    }
-
-    return false;
-  }
-
-  function initializeSiteSettingsRechecks() {
-    if (siteSettingsRecheckerInitialized || window.self !== window.top) {
-      return;
-    }
-    siteSettingsRecheckerInitialized = true;
-    lastSiteSettingsHref = window.location.href;
-
-    const recheckSiteSettings = () => {
-      void applySiteSettingsAndCheckIfBlocked();
-    };
-
-    window.addEventListener('pageshow', event => {
-      if (event.persisted) recheckSiteSettings();
-      else recheckSiteSettingsIfNeeded();
-    }, true);
-    window.addEventListener('popstate', recheckSiteSettingsIfNeeded, true);
-    window.addEventListener('hashchange', recheckSiteSettingsIfNeeded, true);
-    document.addEventListener('visibilitychange', recheckSiteSettingsIfNeeded, true);
-    try {
-      if (window.navigation?.currentEntry && 'oncurrententrychange' in window.navigation) {
-        window.navigation.addEventListener('currententrychange', recheckSiteSettingsIfNeeded);
-        siteSettingsNavigationSupported = true;
-      }
-    } catch (_) {}
-    syncSiteSettingsFallback();
-
-    try {
-      lunaToolsOnSyncChange(changes => {
-        if (changes.lockedSites || changes.blockedSites) {
-          if (changes.lockedSites) siteRuleParseCaches[0]?.clear();
-          if (changes.blockedSites) {
-            siteRuleParseCaches[1]?.clear();
-            siteKeywordCache?.clear();
-          }
-          recheckSiteSettings();
+      // Group required values once, and count only current keys used by the
+      // rule. This preserves wildcard and duplicate-key multiplicity without
+      // repeated getAll(), indexOf() and splice() scans on long query strings.
+      const required = new Map();
+      for (const [key, value] of expectedParams) {
+        let entry = required.get(key);
+        if (!entry) {
+          entry = { total: 0, available: 0, values: new Map() };
+          required.set(key, entry);
         }
-      });
-    } catch (_) {
+        entry.total++;
+        if (value !== '') entry.values.set(value, (entry.values.get(value) || 0) + 1);
+      }
+      for (const [key, value] of currentParams) {
+        const entry = required.get(key);
+        if (!entry) continue;
+        entry.available++;
+        const remaining = entry.values.get(value);
+        if (remaining === 1) entry.values.delete(value);
+        else if (remaining > 1) entry.values.set(value, remaining - 1);
+      }
+      for (const entry of required.values()) {
+        if (entry.available < entry.total || entry.values.size !== 0) return false;
+      }
+      return true;
     }
 
+    function normalizeUrlEscapes(text) {
+      return text.includes('%') ? text.replace(/%[0-9a-f]{2}/gi, escape => escape.toUpperCase()) : text;
+    }
+
+    function matchesBlockedSiteRule(currentUrl, rawRule, comparison) {
+      const ruleText = String(rawRule || '').trim();
+      if (!ruleText) return false;
+
+      const structuredRule = parseSiteRule(ruleText, { allowPath: true });
+      if (!structuredRule) {
+        if (currentUrl.href.includes(ruleText)) return true;
+        if (!/[^\x21-\x7e]|%[0-9a-f]{2}/i.test(ruleText)) return false;
+
+        // Compare the visible keyword with its UTF-8 spelling in the URL. Keep
+        // reserved delimiters and existing escapes intact (e.g. %2F is not /).
+        siteKeywordCache ??= new Map();
+        let keyword = siteKeywordCache.get(ruleText);
+        if (keyword === undefined) {
+          keyword = normalizeUrlEscapes(ruleText.replace(/[^\x21-\x7e]+/gu,
+            part => encodeURIComponent(part.toWellFormed())));
+          if (siteKeywordCache.size < 256) siteKeywordCache.set(ruleText, keyword);
+        }
+        comparison.href ??= normalizeUrlEscapes(currentUrl.href);
+        if (comparison.href.includes(keyword)) return true;
+        // Only form-style query strings use a literal plus to represent a space.
+        if (!keyword.includes('%20') || !currentUrl.search.includes('+')) return false;
+        if (comparison.formHref === undefined) {
+          const formUrl = new URL(currentUrl.href);
+          formUrl.search = currentUrl.search.replace(/\+/g, '%20');
+          comparison.formHref = normalizeUrlEscapes(formUrl.href);
+        }
+        return comparison.formHref.includes(keyword);
+      }
+
+      if (!matchesHostnameRule(comparison.hostname, structuredRule.hostname)) {
+        return false;
+      }
+
+      if (structuredRule.protocol && currentUrl.protocol !== structuredRule.protocol) {
+        return false;
+      }
+
+      if (structuredRule.port && getEffectiveUrlPort(currentUrl) !== structuredRule.port) {
+        return false;
+      }
+
+      // 호스트·스킴·포트를 확인한 뒤 탐색 경로에서 연속된 접두사를 비교합니다.
+      // /board-view, ?v=abcdef, #part1처럼 뒤에 글자가 더 있어도 차단합니다.
+      // 위의 호스트·스킴·포트 검사는 먼저 통과해야 하므로 다른 도메인을
+      // 단순 부분 문자열만으로 차단하지 않습니다. 그 밖의 경우 기존의
+      // 경로 경계·쿼리 순서 무관 매칭을 그대로 사용합니다.
+      comparison.pathQueryHash ??= normalizeUrlEscapes(currentUrl.pathname + currentUrl.search + currentUrl.hash);
+      if (comparison.pathQueryHash.startsWith(structuredRule.normalizedPrefix ??= normalizeUrlEscapes(structuredRule.literalPathQueryHash))) {
+        return true;
+      }
+
+      if (structuredRule.pathname) {
+        const currentPath = comparison.path ??= normalizeUrlEscapes(currentUrl.pathname.replace(/\/+$/, '') || '/');
+        const expectedPath = structuredRule.normalizedPath ??= normalizeUrlEscapes(structuredRule.pathname);
+        if (currentPath !== expectedPath && !currentPath.startsWith(`${expectedPath}/`)) {
+          return false;
+        }
+      }
+
+      // A blocked URL rule describes a URL prefix/keyword. Extra query
+      // parameters (including a different order) must not bypass the rule.
+      if (structuredRule.search) {
+        comparison.params ??= new URLSearchParams(currentUrl.search);
+        // The expected parameters are read-only; each comparison still
+        // builds its own mutable matching state.
+        const expectedParams = structuredRule.expectedParams ??= new URLSearchParams(structuredRule.search);
+        if (!includesSearchParameters(comparison.params, expectedParams)) return false;
+      }
+
+      if (structuredRule.hash) {
+        const currentHash = comparison.hash ??= normalizeUrlEscapes(currentUrl.hash.replace(/\/+$/, ''));
+        const expectedHash = structuredRule.normalizedHash ??= normalizeUrlEscapes(structuredRule.hash);
+        if (currentHash !== expectedHash && !currentHash.startsWith(`${expectedHash}/`)) {
+          return false;
+        }
+      }
+
+      return true;
+    }
+
+    const SITE_SETTINGS_RECHECK_INTERVAL_MS = 1000;
+    let siteSettingsUnloadHandler = null;
+    let siteSettingsRecheckerInitialized = false;
+    let lastSiteSettingsHref = '';
+    let siteSettingsCheckGeneration = 0;
+    let siteSettingsRetryNeeded = false;
+    let siteSettingsHasRules = false;
+    let siteSettingsFallbackTimer = null;
+    let siteSettingsNavigationSupported = false;
+    function syncSiteSettingsFallback() {
+      const needed = siteSettingsRetryNeeded || (!siteSettingsNavigationSupported && siteSettingsHasRules);
+      if (needed && siteSettingsFallbackTimer === null) {
+        siteSettingsFallbackTimer = setInterval(recheckSiteSettingsIfNeeded, SITE_SETTINGS_RECHECK_INTERVAL_MS);
+      } else if (!needed && siteSettingsFallbackTimer !== null) {
+        clearInterval(siteSettingsFallbackTimer);
+        siteSettingsFallbackTimer = null;
+      }
+    }
+    function recheckSiteSettingsIfNeeded() {
+      if (window.location.href !== lastSiteSettingsHref || siteSettingsRetryNeeded) {
+        void applySiteSettingsAndCheckIfBlocked();
+      }
+    }
+
+    function isCurrentSiteSettingsCheck(checkGeneration, checkedHref) {
+      return checkGeneration === siteSettingsCheckGeneration && window.location.href === checkedHref;
+    }
+
+    function setSiteLockEnabled(isEnabled) {
+      if (isEnabled) {
+        if (!siteSettingsUnloadHandler) {
+          siteSettingsUnloadHandler = (event) => {
+            event.preventDefault();
+            event.returnValue = '';
+          };
+          window.addEventListener('beforeunload', siteSettingsUnloadHandler);
+        }
+        return;
+      }
+
+      if (siteSettingsUnloadHandler) {
+        window.removeEventListener('beforeunload', siteSettingsUnloadHandler);
+        siteSettingsUnloadHandler = null;
+      }
+    }
+
+    async function applySiteSettingsAndCheckIfBlocked() {
+      if (window.self !== window.top) {
+        return false;
+      }
+
+      const checkGeneration = ++siteSettingsCheckGeneration;
+      siteSettingsRetryNeeded = false;
+      // location.href is already serialized by the browser. Preserve the fresh
+      // storage read and generation check, but do not construct a URL on pages
+      // with no lock/block rules.
+      const checkedHref = window.location.href;
+      lastSiteSettingsHref = checkedHref;
+
+      let settingsRead = false;
+      try {
+        const { lockedSites = [], blockedSites = [] } = await chrome.storage.sync.get(['lockedSites', 'blockedSites']);
+        settingsRead = true;
+
+        // A storage read can finish after an SPA navigation or a newer settings check.
+        // Never apply a result that was calculated for an earlier URL/state.
+        if (!isCurrentSiteSettingsCheck(checkGeneration, checkedHref)) {
+          if (checkGeneration === siteSettingsCheckGeneration) recheckSiteSettingsIfNeeded();
+          return false;
+        }
+
+        siteSettingsHasRules = Boolean((Array.isArray(lockedSites) && lockedSites.length) ||
+          (Array.isArray(blockedSites) && blockedSites.length));
+        if (!siteSettingsHasRules) {
+          setSiteLockEnabled(false);
+          return false;
+        }
+        // Only share derived values within this exact URL and settings snapshot.
+        const currentUrl = new URL(checkedHref);
+        const comparison = { hostname: normalizeHostname(currentUrl.hostname) };
+        if (Array.isArray(blockedSites) && blockedSites.some(rule => matchesBlockedSiteRule(currentUrl, rule, comparison))) {
+          setSiteLockEnabled(false);
+          window.location.replace('about:blank');
+          return true;
+        }
+
+        const shouldLock = Array.isArray(lockedSites) && lockedSites.some(rule => matchesLockedSiteRule(currentUrl, rule, comparison));
+        setSiteLockEnabled(shouldLock);
+      } catch (e) {
+        // 설정 조회가 실패했을 때 이전 검사에서 등록한 beforeunload 잠금이 남으면
+        // 사용자가 잠금을 해제했는데도 페이지 이동/닫기가 계속 방해될 수 있습니다.
+        // 현재 URL/검사 세대가 여전히 유효할 때만 fail-safe로 해제합니다.
+        if (isCurrentSiteSettingsCheck(checkGeneration, checkedHref)) {
+          setSiteLockEnabled(false);
+          // 읽기 오류가 해소되면 같은 페이지에서도 설정이 다시 적용되어야 합니다.
+          siteSettingsRetryNeeded = !settingsRead && Boolean(chrome.runtime?.id);
+        }
+      } finally {
+        if (checkGeneration === siteSettingsCheckGeneration) syncSiteSettingsFallback();
+      }
+
+      return false;
+    }
+
+    function initializeSiteSettingsRechecks() {
+      if (siteSettingsRecheckerInitialized || window.self !== window.top) {
+        return;
+      }
+      siteSettingsRecheckerInitialized = true;
+      lastSiteSettingsHref = window.location.href;
+
+      const recheckSiteSettings = () => {
+        void applySiteSettingsAndCheckIfBlocked();
+      };
+
+      window.addEventListener('pageshow', event => {
+        if (event.persisted) recheckSiteSettings();
+        else recheckSiteSettingsIfNeeded();
+      }, true);
+      window.addEventListener('popstate', recheckSiteSettingsIfNeeded, true);
+      window.addEventListener('hashchange', recheckSiteSettingsIfNeeded, true);
+      document.addEventListener('visibilitychange', recheckSiteSettingsIfNeeded, true);
+      try {
+        if (window.navigation?.currentEntry && 'oncurrententrychange' in window.navigation) {
+          window.navigation.addEventListener('currententrychange', recheckSiteSettingsIfNeeded);
+          siteSettingsNavigationSupported = true;
+        }
+      } catch (_) {}
+      syncSiteSettingsFallback();
+
+      try {
+        lunaToolsOnSyncChange(changes => {
+          if (changes.lockedSites || changes.blockedSites) {
+            if (changes.lockedSites) siteRuleParseCaches[0]?.clear();
+            if (changes.blockedSites) {
+              siteRuleParseCaches[1]?.clear();
+              siteKeywordCache?.clear();
+            }
+            recheckSiteSettings();
+          }
+        });
+      } catch (_) {
+      }
+
+    }
+
+    // Install listeners before the first read to avoid a second unconditional read
+    // and to catch changes while the first asynchronous request is outstanding.
+    initializeSiteSettingsRechecks();
+    return applySiteSettingsAndCheckIfBlocked();
   }
 
-  // Install listeners before the first read to avoid a second unconditional read
-  // and to catch changes while the first asynchronous request is outstanding.
-  initializeSiteSettingsRechecks();
-  const isBlocked = await applySiteSettingsAndCheckIfBlocked();
-  
+  // Keep the asynchronous boundary for both top frames and subframes.
+  const isBlocked = await (window.self === window.top ? initializeTopFrameSiteSettings() : false);
+
   if (isBlocked) {
     return;
   }
 
-  class MouseGestureHandler {
-    static MIN_DRAG_DISTANCE_SQ = 100;
-    static MIN_FINAL_DISTANCE_SQ = 625;
-    static MESSAGE_ACTION = 'perform-gesture';
-    static RIGHT_MOUSE_BUTTON = 2;
-    static RIGHT_MOUSE_BUTTON_MASK = 2;
+  // Even the class/prototype and its static fields can be deferred until a
+  // trusted right-button candidate, not just the instance and move handler.
+  function createMouseGestureHandler() {
+    class MouseGestureHandler {
+      static MIN_DRAG_DISTANCE_SQ = 100;
+      static MIN_FINAL_DISTANCE_SQ = 625;
+      static MESSAGE_ACTION = 'perform-gesture';
+      static RIGHT_MOUSE_BUTTON = 2;
+      static RIGHT_MOUSE_BUTTON_MASK = 2;
 
-    constructor() {
-      this.isMouseDown = false;
-      this.startX = 0;
-      this.startY = 0;
-      this.didMove = false;
-      this.isTrustedSequence = false;
-      this.suppressNextContextMenu = false;
-      this.startEvent = null;
+      constructor() {
+        this.isMouseDown = false;
+        this.startX = 0;
+        this.startY = 0;
+        this.didMove = false;
+        this.isTrustedSequence = false;
+        this.suppressNextContextMenu = false;
+        this.startEvent = null;
 
-      // Motion is subscribed only during an accepted right-button press.
-      this.handleMouseMove = this.handleMouseMove.bind(this);
-      this.mouseMoveOptions = { capture: true, passive: true };
-    }
-
-    _resetPointerState() {
-      if (this.isMouseDown) window.removeEventListener('mousemove', this.handleMouseMove, this.mouseMoveOptions);
-      this.isMouseDown = false;
-      this.didMove = false;
-      this.isTrustedSequence = false;
-      this.startEvent = null;
-    }
-
-    _resetState() {
-      this._resetPointerState();
-      this.suppressNextContextMenu = false;
-    }
-
-    handleMouseDown(event) {
-      if (!event.isTrusted) return;
-      if (this.isMouseDown || this.suppressNextContextMenu) this._resetState();
-      if (event.button !== MouseGestureHandler.RIGHT_MOUSE_BUTTON ||
-          event.buttons !== MouseGestureHandler.RIGHT_MOUSE_BUTTON_MASK ||
-          event.defaultPrevented || event.ctrlKey || event.altKey || event.shiftKey || event.metaKey ||
-          lunaToolsIsProtectedInputEvent(event, { includeControls: true, includeActiveElement: false })) return;
-
-      this.isMouseDown = true;
-      window.addEventListener('mousemove', this.handleMouseMove, this.mouseMoveOptions);
-      this.isTrustedSequence = true;
-      this.startEvent = event;
-      this.startX = event.clientX;
-      this.startY = event.clientY;
-      this.didMove = false;
-      this.suppressNextContextMenu = false;
-    }
-
-    handleMouseMove(event) {
-      if (!event.isTrusted || !this.isTrustedSequence) return;
-      if (!this.isMouseDown) return;
-
-      if (this.startEvent?.defaultPrevented || document.visibilityState === 'hidden' || !document.hasFocus()) {
-        this._resetState();
-        return;
-      }
-      // 페이지 밖에서 오른쪽 mouseup이 유실되어도 다음 실제 이동에서
-      // 오래된 제스처 상태가 남지 않도록 현재 버튼 상태로 복구한다.
-      if ((event.buttons & MouseGestureHandler.RIGHT_MOUSE_BUTTON_MASK) === 0) {
-        this._resetState();
-        return;
+        // Motion is subscribed only during an accepted right-button press.
+        this.handleMouseMove = this.handleMouseMove.bind(this);
+        this.mouseMoveOptions = { capture: true, passive: true };
       }
 
-      if (this.didMove) return;
-
-      const deltaX = event.clientX - this.startX;
-      const deltaY = event.clientY - this.startY;
-      if ((deltaX ** 2 + deltaY ** 2) > MouseGestureHandler.MIN_DRAG_DISTANCE_SQ) {
-        this.didMove = true;
-      }
-    }
-
-    handleMouseUp(event) {
-      if (!event.isTrusted || !this.isTrustedSequence) return;
-      if (!this.isMouseDown) return;
-      if (this.startEvent?.defaultPrevented || document.visibilityState === 'hidden' || !document.hasFocus()) {
-        this._resetState();
-        return;
-      }
-      if (event.button !== MouseGestureHandler.RIGHT_MOUSE_BUTTON) {
-        this._resetState();
-        return;
+      _resetPointerState() {
+        if (this.isMouseDown) window.removeEventListener('mousemove', this.handleMouseMove, this.mouseMoveOptions);
+        this.isMouseDown = false;
+        this.didMove = false;
+        this.isTrustedSequence = false;
+        this.startEvent = null;
       }
 
-      const hadGestureLikeDrag = this.didMove;
-      const gestureDirection = this._determineGestureDirection(event.clientX, event.clientY);
-
-      if (gestureDirection) {
-        this.suppressNextContextMenu = true;
-        this._sendGestureMessage(gestureDirection);
-      } else if (hadGestureLikeDrag) {
-        this.suppressNextContextMenu = true;
+      _resetState() {
+        this._resetPointerState();
+        this.suppressNextContextMenu = false;
       }
 
-      this._resetPointerState();
-    }
+      handleMouseDown(event) {
+        if (!event.isTrusted) return;
+        if (this.isMouseDown || this.suppressNextContextMenu) this._resetState();
+        if (event.button !== MouseGestureHandler.RIGHT_MOUSE_BUTTON ||
+            event.buttons !== MouseGestureHandler.RIGHT_MOUSE_BUTTON_MASK ||
+            event.defaultPrevented || event.ctrlKey || event.altKey || event.shiftKey || event.metaKey ||
+            lunaToolsIsProtectedInputEvent(event, { includeControls: true, includeActiveElement: false })) return;
 
-    _determineGestureDirection(endX, endY) {
-      const deltaX = endX - this.startX;
-      const deltaY = endY - this.startY;
-      const distanceSq = deltaX ** 2 + deltaY ** 2;
-
-      if (distanceSq < MouseGestureHandler.MIN_FINAL_DISTANCE_SQ) {
-        return null;
+        this.isMouseDown = true;
+        window.addEventListener('mousemove', this.handleMouseMove, this.mouseMoveOptions);
+        this.isTrustedSequence = true;
+        this.startEvent = event;
+        this.startX = event.clientX;
+        this.startY = event.clientY;
+        this.didMove = false;
+        this.suppressNextContextMenu = false;
       }
 
-      if (Math.abs(deltaY) > Math.abs(deltaX)) {
-        return deltaY < 0 ? 'U' : 'D';
-      }
-      return deltaX > 0 ? 'R' : 'L';
-    }
+      handleMouseMove(event) {
+        if (!event.isTrusted || !this.isTrustedSequence) return;
+        if (!this.isMouseDown) return;
 
-    _sendGestureMessage(gesture) {
-      try {
-        chrome.runtime.sendMessage({ action: MouseGestureHandler.MESSAGE_ACTION, gesture });
-      } catch (error) {
-      }
-    }
+        if (this.startEvent?.defaultPrevented || document.visibilityState === 'hidden' || !document.hasFocus()) {
+          this._resetState();
+          return;
+        }
+        // 페이지 밖에서 오른쪽 mouseup이 유실되어도 다음 실제 이동에서
+        // 오래된 제스처 상태가 남지 않도록 현재 버튼 상태로 복구한다.
+        if ((event.buttons & MouseGestureHandler.RIGHT_MOUSE_BUTTON_MASK) === 0) {
+          this._resetState();
+          return;
+        }
 
-    handleContextMenu(event) {
-      if (!event.isTrusted) return;
-      if (this.startEvent?.defaultPrevented) {
-        this._resetState();
-        return;
-      }
-      // Some platforms dispatch contextmenu on right-button down, before any
-      // drag or mouseup. Keep tracking that sequence instead of discarding it;
-      // an ordinary early right click must still be allowed to open its menu.
-      if (this.isMouseDown) {
-        if (this.didMove || this.suppressNextContextMenu) event.preventDefault();
-        return;
-      }
-      if (this.didMove || this.suppressNextContextMenu) {
-        event.preventDefault();
-      }
-      this._resetState();
-    }
+        if (this.didMove) return;
 
-    handleBlur(event) {
-      // The window capture listener also sees form controls losing focus.
-      // Right-clicking outside one may blur it as part of this same gesture.
-      if (!event.isTrusted || event.target !== window) return;
-      if (this.isMouseDown || this.suppressNextContextMenu) {
+        const deltaX = event.clientX - this.startX;
+        const deltaY = event.clientY - this.startY;
+        if ((deltaX ** 2 + deltaY ** 2) > MouseGestureHandler.MIN_DRAG_DISTANCE_SQ) {
+          this.didMove = true;
+        }
+      }
+
+      handleMouseUp(event) {
+        if (!event.isTrusted || !this.isTrustedSequence) return;
+        if (!this.isMouseDown) return;
+        if (this.startEvent?.defaultPrevented || document.visibilityState === 'hidden' || !document.hasFocus()) {
+          this._resetState();
+          return;
+        }
+        if (event.button !== MouseGestureHandler.RIGHT_MOUSE_BUTTON) {
+          this._resetState();
+          return;
+        }
+
+        const hadGestureLikeDrag = this.didMove;
+        const gestureDirection = this._determineGestureDirection(event.clientX, event.clientY);
+
+        if (gestureDirection) {
+          this.suppressNextContextMenu = true;
+          this._sendGestureMessage(gestureDirection);
+        } else if (hadGestureLikeDrag) {
+          this.suppressNextContextMenu = true;
+        }
+
+        this._resetPointerState();
+      }
+
+      _determineGestureDirection(endX, endY) {
+        const deltaX = endX - this.startX;
+        const deltaY = endY - this.startY;
+        const distanceSq = deltaX ** 2 + deltaY ** 2;
+
+        if (distanceSq < MouseGestureHandler.MIN_FINAL_DISTANCE_SQ) {
+          return null;
+        }
+
+        if (Math.abs(deltaY) > Math.abs(deltaX)) {
+          return deltaY < 0 ? 'U' : 'D';
+        }
+        return deltaX > 0 ? 'R' : 'L';
+      }
+
+      _sendGestureMessage(gesture) {
+        try {
+          chrome.runtime.sendMessage({ action: MouseGestureHandler.MESSAGE_ACTION, gesture });
+        } catch (error) {
+        }
+      }
+
+      handleContextMenu(event) {
+        if (!event.isTrusted) return;
+        if (this.startEvent?.defaultPrevented) {
+          this._resetState();
+          return;
+        }
+        // Some platforms dispatch contextmenu on right-button down, before any
+        // drag or mouseup. Keep tracking that sequence instead of discarding it;
+        // an ordinary early right click must still be allowed to open its menu.
+        if (this.isMouseDown) {
+          if (this.didMove || this.suppressNextContextMenu) event.preventDefault();
+          return;
+        }
+        if (this.didMove || this.suppressNextContextMenu) {
+          event.preventDefault();
+        }
         this._resetState();
       }
-    }
 
-    handleLifecycleReset(event) {
-      if (event?.isTrusted === false) return;
-      if (this.isMouseDown || this.suppressNextContextMenu) {
-        this._resetState();
+      handleBlur(event) {
+        // The window capture listener also sees form controls losing focus.
+        // Right-clicking outside one may blur it as part of this same gesture.
+        if (!event.isTrusted || event.target !== window) return;
+        if (this.isMouseDown || this.suppressNextContextMenu) {
+          this._resetState();
+        }
       }
-    }
 
+      handleLifecycleReset(event) {
+        if (event?.isTrusted === false) return;
+        if (this.isMouseDown || this.suppressNextContextMenu) {
+          this._resetState();
+        }
+      }
+
+    }
+    return new MouseGestureHandler();
   }
 
   // Keep the original event targets, phases and registration order, but build
@@ -825,10 +844,9 @@ async function lunaToolsWriteTextToClipboard(text) {
     const dispatchGesture = event => {
       if (!mouseGesture) {
         if (event.type !== 'mousedown' || !event.isTrusted ||
-            event.button !== MouseGestureHandler.RIGHT_MOUSE_BUTTON ||
-            event.buttons !== MouseGestureHandler.RIGHT_MOUSE_BUTTON_MASK ||
+            event.button !== 2 || event.buttons !== 2 ||
             event.defaultPrevented || event.ctrlKey || event.altKey || event.shiftKey || event.metaKey) return;
-        mouseGesture = new MouseGestureHandler();
+        mouseGesture = createMouseGestureHandler();
       }
 
       switch (event.type) {

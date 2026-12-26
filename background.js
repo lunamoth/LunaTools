@@ -1229,7 +1229,7 @@ class TabManager {
     }
   }
 
-  async checkForDuplicateAndFocusExisting(tab, { currentBecameDuplicate = false, parsedLiveUrl = null } = {}) {
+  checkForDuplicateAndFocusExisting(tab, { currentBecameDuplicate = false, parsedLiveUrl = null } = {}) {
     if (!this._isValidTabForProcessing(tab)) return;
 
     const tabUrlString = this._getTabUrlString(tab);
@@ -1244,7 +1244,9 @@ class TabManager {
       this._addUrlToCache(tab.id, parsedUrl, tab.windowId);
     }
 
-    await this._findAndHandleDuplicates(tab, parsedUrl, currentBecameDuplicate);
+    // The unique-tab path is purely synchronous. Only a real duplicate
+    // operation creates a promise/serial queue.
+    return this._findAndHandleDuplicates(tab, parsedUrl, currentBecameDuplicate);
   }
 
   async _runDuplicateOperationSerially(lockKey, operation) {
@@ -1278,7 +1280,7 @@ class TabManager {
       this._removeUrlFromCache(liveTab.id, cachedInfo.url);
     }
 
-    const liveUrl = this._tryParseUrl(urlString);
+    const liveUrl = cachedInfo?.url.href === urlString ? cachedInfo.url : this._tryParseUrl(urlString);
     if (liveUrl) {
       this._addUrlToCache(liveTab.id, liveUrl, liveTab.windowId);
     }
@@ -1306,7 +1308,7 @@ class TabManager {
     return best;
   }
 
-  async _findAndHandleDuplicates(currentTab, parsedUrl, currentBecameDuplicate = false) {
+  _findAndHandleDuplicates(currentTab, parsedUrl, currentBecameDuplicate = false) {
     const href = parsedUrl.href;
     const bucket = this.reverseUrlLookup.get(href);
     // A normal unique page has no active duplicate queue at all. Avoid

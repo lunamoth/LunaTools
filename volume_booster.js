@@ -370,15 +370,14 @@
             if (!this.#hasSetupMedia || !this.#audioContext ||
                 (!this.#pendingDetachedMediaRefs.size && !this.#disconnectedMediaRefs.size)) return;
             this.#pruneDeadMediaRefs();
+            if (!this.#pendingDetachedMediaRefs.size && !this.#disconnectedMediaRefs.size) return;
 
             // Reinsertions only need attention for media already tracked by this
             // processor. Walking every descendant of every added DOM subtree here
             // duplicated the debounced new-media scan and could synchronously stall
             // large SPAs even after the booster had been turned off.
-            const trackedRefs = new Set([
-                ...this.#pendingDetachedMediaRefs,
-                ...this.#disconnectedMediaRefs
-            ]);
+            const trackedRefs = new Set(this.#pendingDetachedMediaRefs);
+            for (const mediaRef of this.#disconnectedMediaRefs) trackedRefs.add(mediaRef);
             for (const mediaRef of trackedRefs) {
                 const media = mediaRef.deref();
                 if (!media || !media.isConnected) continue;
@@ -779,7 +778,10 @@
         }
 
         #shouldQueueAttributeTarget(target) {
-            return target instanceof Element && target.matches('video, audio, source');
+            if (!(target instanceof Element)) return false;
+            const localName = target.localName;
+            if (typeof localName === 'string' && localName.length !== 5 && localName.length !== 6) return false;
+            return target.matches('video, audio, source');
         }
 
         #observeMutationRootWithObserver(rootNode) {
