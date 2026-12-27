@@ -479,10 +479,11 @@ document.addEventListener('DOMContentLoaded', () => {
                 ? 'single-window'
                 : String(tab.windowId);
             const incognito = tab.incognito === true;
-            if (windowPrivacyByKey.has(windowKey) && windowPrivacyByKey.get(windowKey) !== incognito) {
+            const previousPrivacy = windowPrivacyByKey.get(windowKey);
+            if (previousPrivacy !== undefined && previousPrivacy !== incognito) {
                 throw new Error(`${contextMessage}의 같은 창에 서로 다른 시크릿 모드 정보가 들어 있습니다.`);
             }
-            windowPrivacyByKey.set(windowKey, incognito);
+            if (previousPrivacy === undefined) windowPrivacyByKey.set(windowKey, incognito);
 
             if (!Number.isSafeInteger(tab.groupId) || tab.groupId < 0) continue;
 

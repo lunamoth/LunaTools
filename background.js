@@ -1870,10 +1870,12 @@ class TabManager {
 
     // Preserve both the explicit navigation event and the earlier
     // pending-navigation evidence when selecting the original surviving tab.
+    // The indexes and URL were validated above, in the same synchronous
+    // segment. Avoid repeating cache validation before duplicate selection.
     if (currentBecameDuplicate || urlChanged || windowChanged || committedPendingNavigation) {
-      await this.checkForDuplicateAndFocusExisting(tab, { currentBecameDuplicate: true, parsedLiveUrl: newParsedUrl });
+      await this._findAndHandleDuplicates(tab, newParsedUrl, true);
     } else if (tab.status === 'complete' && oldCachedInfo && oldCachedInfo.url.href === newParsedUrl.href) {
-      await this.checkForDuplicateAndFocusExisting(tab, { currentBecameDuplicate: false, parsedLiveUrl: newParsedUrl });
+      await this._findAndHandleDuplicates(tab, newParsedUrl, false);
     }
   }
 
@@ -2130,8 +2132,25 @@ chrome.tabs.onCreated.addListener(async (tab) => {
   }
 });
 
-chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
+// A status-only completion for an already indexed, globally unique URL
+// cannot start duplicate cleanup. The event's Tab is sufficient for this
+// no-op only; changes, pending navigation, and uncertain state retain the
+// live tabs.get() path below. In particular, never use it to authorize a close.
+function isKnownUniqueCompletion(tabId, changeInfo, tab) {
+  if (!tabCacheInitialized || changeInfo.url || changeInfo.status !== 'complete' ||
+      !tab || tab.id !== tabId || tab.status !== 'complete' ||
+      pendingTabUpdateTokens.has(tabId) || tabManager.pendingDuplicateNavigation.has(tabId) ||
+      tabManager.pendingDuplicateRemovals.has(tabId) || tabManager.duplicateOperationQueues.size ||
+      tabManager._hasPendingTabNavigation(tab)) return false;
+  const cached = tabManager.urlCache.get(tabId);
+  if (!cached || cached.windowId !== tab.windowId || cached.url.href !== tab.url) return false;
+  const bucket = tabManager.reverseUrlLookup.get(cached.url.href);
+  return bucket?.size === 1 && bucket.has(tabId);
+}
+
+chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   if (!changeInfo.url && changeInfo.status !== 'complete') return;
+  if (isKnownUniqueCompletion(tabId, changeInfo, tab)) return;
   // A complete event can supersede the URL event while cache initialization
   // is pending; carry the navigation signal forward if it is still current.
   const token = {

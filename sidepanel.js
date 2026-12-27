@@ -730,9 +730,10 @@ document.addEventListener('DOMContentLoaded', function() {
                     if (!isValidOpenableHostname(hostname)) return null;
                     if (listState) listState.validHost = hostname;
                 }
-                if (parsed.href.length > CONFIG.MAX_URL_LENGTH) return null;
+                const href = parsed.href;
+                if (href.length > CONFIG.MAX_URL_LENGTH) return null;
                 if (parsed.username || parsed.password) return null;
-                return parsed.href;
+                return href;
             } catch (_) {
                 return null;
             }
@@ -5058,6 +5059,30 @@ document.addEventListener('DOMContentLoaded', function() {
         sessionListEl.replaceChildren(fragment);
       };
       
+      // Group metadata is immutable for a published session array. Cache only
+      // rows that were actually rendered, with a bound and per-snapshot reset.
+      // Do not cache localized date strings: timezone or locale may change.
+      const sessionRowMetadataBySnapshot = new WeakMap();
+      const getSessionRowMetadata = session => {
+        let metadataCache = sessionRowMetadataBySnapshot.get(allSessions);
+        if (!metadataCache) {
+          metadataCache = { rows: new WeakMap(), count: 0 };
+          sessionRowMetadataBySnapshot.set(allSessions, metadataCache);
+        }
+        const cached = metadataCache.rows.get(session);
+        if (cached) return cached;
+        let groupIds;
+        for (const tab of session.tabs) {
+          if (Number.isInteger(tab.groupId) && tab.groupId >= 0) (groupIds ??= new Set()).add(tab.groupId);
+        }
+        const metadata = { groupCount: groupIds?.size ?? 0, timestamp: getSessionTimestamp(session) };
+        if (metadataCache.count < 4096) {
+          metadataCache.rows.set(session, metadata);
+          metadataCache.count++;
+        }
+        return metadata;
+      };
+
       // Prepare the static action subtree once. A detached prototype never
       // contains session data or listeners; every row gets its own fresh clone.
       let sessionRowPrototype;
@@ -5077,13 +5102,8 @@ document.addEventListener('DOMContentLoaded', function() {
         const item = sessionRowPrototype.cloneNode(true);
         item.dataset.sessionId = session.id;
         if (session.isPinned) item.classList.add('pinned');
-        let groupIds;
-        for (const tab of session.tabs) {
-          if (Number.isInteger(tab.groupId) && tab.groupId >= 0) (groupIds ??= new Set()).add(tab.groupId);
-        }
-        const groupCount = groupIds?.size ?? 0;
-        const sessionIdNum = getSessionTimestamp(session);
-        const dateMeta = formatDate(sessionIdNum, dateFormatter);
+        const { groupCount, timestamp } = getSessionRowMetadata(session);
+        const dateMeta = formatDate(timestamp, dateFormatter);
         const countMeta = `탭: ${session.tabs.length}${groupCount > 0 ? `, 그룹: ${groupCount}` : ''}`;
         const sessionNameEl = item.querySelector('.session-name');
         sessionNameEl.textContent = session.name;

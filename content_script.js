@@ -303,8 +303,8 @@ async function lunaToolsWriteTextToClipboard(text) {
     // Two bounded caches keep lock and block interpretation separate.
     const siteRuleParseCaches = [];
     let siteKeywordCache;
-    function parseSiteRule(rawRule, { allowPath = false } = {}) {
-      const entry = String(rawRule || '').trim();
+    // Callers normalize the rule exactly once; cache keys remain trimmed.
+    function parseSiteRule(entry, allowPath = false) {
       const cache = siteRuleParseCaches[allowPath ? 1 : 0] ??= new Map();
       const cached = cache.get(entry);
       if (cached !== undefined) return cached; // null is a cached keyword, too.
@@ -351,7 +351,7 @@ async function lunaToolsWriteTextToClipboard(text) {
     }
 
     function matchesLockedSiteRule(currentUrl, rawRule, comparison) {
-      const rule = parseSiteRule(rawRule);
+      const rule = parseSiteRule(String(rawRule || '').trim());
       return Boolean(
         rule &&
         matchesHostnameRule(comparison.hostname, rule.hostname) &&
@@ -433,7 +433,7 @@ async function lunaToolsWriteTextToClipboard(text) {
       const ruleText = String(rawRule || '').trim();
       if (!ruleText) return false;
 
-      const structuredRule = parseSiteRule(ruleText, { allowPath: true });
+      const structuredRule = parseSiteRule(ruleText, true);
       if (!structuredRule) {
         if (currentUrl.href.includes(ruleText)) return true;
         if (!/[^\x21-\x7e]|%[0-9a-f]{2}/i.test(ruleText)) return false;
@@ -1423,8 +1423,9 @@ async function lunaToolsWriteTextToClipboard(text) {
   // its original position but build video state only when a shortcut is used.
   let pipHandler;
   document.addEventListener('keydown', event => {
-    if (!event.isTrusted || event.repeat || event.defaultPrevented || event.isComposing || event.altKey || event.metaKey) return;
-    if (!(event.ctrlKey && event.shiftKey && (event.code === 'KeyP' || event.key?.toUpperCase() === 'P'))) return;
+    if (!event.ctrlKey || !event.shiftKey || event.altKey || event.metaKey ||
+        !event.isTrusted || event.repeat || event.defaultPrevented || event.isComposing ||
+        (event.code !== 'KeyP' && event.key?.toUpperCase() !== 'P')) return;
     if (lunaToolsIsProtectedInputEvent(event, { allowNonEditableControls: true })) return;
     event.preventDefault();
     event.stopPropagation();
@@ -5105,8 +5106,8 @@ async function lunaToolsWriteTextToClipboard(text) {
   // The large conversion dictionaries/regexes and styles are allocated only
   // in the frame where the first genuine conversion shortcut is used.
   function startTextConverter(event) {
-    if (!event.isTrusted || event.repeat || event.defaultPrevented || event.isComposing ||
-        !event.altKey || event.ctrlKey || event.shiftKey || event.metaKey ||
+    if (!event.altKey || event.ctrlKey || event.shiftKey || event.metaKey ||
+        !event.isTrusted || event.repeat || event.defaultPrevented || event.isComposing ||
         !(event.code === 'KeyZ' || event.key === 'z' || event.key === 'Z') ||
         lunaToolsIsProtectedInputEvent(event)) return;
     event.preventDefault();
@@ -5119,8 +5120,8 @@ async function lunaToolsWriteTextToClipboard(text) {
 
   let rotator;
   document.addEventListener('keydown', event => {
-    if (!event.isTrusted || event.repeat || event.defaultPrevented || event.isComposing || event.metaKey ||
-        event.code !== 'KeyR' || !event.ctrlKey || !event.shiftKey || !event.altKey ||
+    if (!event.ctrlKey || !event.shiftKey || !event.altKey || event.metaKey ||
+        event.code !== 'KeyR' || !event.isTrusted || event.repeat || event.defaultPrevented || event.isComposing ||
         lunaToolsIsProtectedInputEvent(event, { allowNonEditableControls: true })) return;
     rotator ??= createVideoRotator();
     rotator.rotate(event);

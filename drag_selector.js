@@ -346,12 +346,14 @@
 
                 try {
                     const url = new URL(href, link.baseURI || document.baseURI);
-                    const hashIndex = url.href.indexOf('#');
+                    const urlHref = url.href;
+                    const hashIndex = urlHref.indexOf('#');
                     if (hashIndex >= 0) {
                         const currentHref = window.location.href;
-                        const documentHref = currentHref.split('#', 1)[0];
-                        if (url.href.slice(0, hashIndex) === documentHref) {
-                            if (url.href === currentHref || !url.hash || /^#(?:top$|:~:text=)/i.test(url.hash)) return null;
+                        const currentHashIndex = currentHref.indexOf('#');
+                        const documentHref = currentHashIndex < 0 ? currentHref : currentHref.slice(0, currentHashIndex);
+                        if (urlHref.slice(0, hashIndex) === documentHref) {
+                            if (urlHref === currentHref || !url.hash || /^#(?:top$|:~:text=)/i.test(url.hash)) return null;
                             // 문서 목차와 해시로 화면을 바꾸는 앱을 구분합니다.
                             if (!/^#!?\//.test(url.hash) && this.#hasDocumentAnchor(url.hash)) {
                                 return null;
@@ -438,7 +440,7 @@
                                 return task.links;
                             }
                             const url = this.#getLinkUrl(element);
-                            if (url && ['http:', 'https:'].includes(url.protocol) && this.#hasVisibleLinkRect(element)) {
+                            if (url && (url.protocol === 'http:' || url.protocol === 'https:') && this.#hasVisibleLinkRect(element)) {
                                 task.links.push(element);
                             }
                         }
@@ -481,15 +483,16 @@
                         if (element.localName.length === 1 && element.matches('a[href]')) {
                             if (!this.#isLinkScanTaskUsable(task)) return null;
                             const url = this.#getLinkUrl(element);
-                            if (url && ['http:', 'https:'].includes(url.protocol) &&
+                            const href = url?.href;
+                            if (url && (url.protocol === 'http:' || url.protocol === 'https:') &&
                                 !url.username && !url.password && url.hostname &&
-                                url.href.length <= MAX_URL_LENGTH && !selected.has(url.href) &&
+                                href.length <= MAX_URL_LENGTH && !selected.has(href) &&
                                 this.#hasVisibleLinkRect(element, selectionRect)) {
                                 // Freeze the URL that actually passed hit testing.
                                 // A yielded scan may outlive an href/DOM mutation.
                                 // Re-reading element.href afterward can open a URL
                                 // that never belonged to the selected rectangle.
-                                selected.add(url.href);
+                                selected.add(href);
                                 if (selected.size > MAX_URLS_PER_ACTION) {
                                     task.rescanStoppedAtLimit = true;
                                     return selected;

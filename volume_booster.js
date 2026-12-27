@@ -7,8 +7,9 @@
     // configuration synchronously on the first accepted shortcut.
     let toggle;
     window.addEventListener('keydown', e => {
-        if (!e.isTrusted || e.repeat || e.defaultPrevented || e.isComposing || e.ctrlKey || e.shiftKey || e.metaKey) return;
-        if (!e.altKey || (e.code !== 'KeyV' && e.key?.toLowerCase() !== 'v') ||
+        if (!e.altKey || e.ctrlKey || e.shiftKey || e.metaKey ||
+            !e.isTrusted || e.repeat || e.defaultPrevented || e.isComposing) return;
+        if ((e.code !== 'KeyV' && e.key?.toLowerCase() !== 'v') ||
             lunaToolsIsProtectedInputEvent(e, { allowNonEditableControls: true })) return;
 
         e.preventDefault();
@@ -566,7 +567,7 @@
                 const nameLength = element.localName.length;
                 if ((nameLength !== 5 && nameLength !== 6) || !element.matches('video, audio, source')) return;
                 let media = element;
-                if (element.matches('source')) {
+                if (nameLength === 6 && element.matches('source')) {
                     media = element.parentElement;
                     if (!media?.matches('video, audio')) return;
                 }
@@ -777,6 +778,16 @@
                 node?.nodeType === Node.DOCUMENT_NODE;
         }
 
+        #hasRelevantMutationNodes(nodes) {
+            // Text/comment-only additions cannot discover a new media element
+            // or shadow host. Existing audio-route reconciliation still sees
+            // all mutations, preserving its fallback recovery behavior.
+            for (const node of nodes) {
+                if (this.#shouldQueueAddedNode(node)) return true;
+            }
+            return false;
+        }
+
         #shouldQueueAttributeTarget(target) {
             if (!(target instanceof Element)) return false;
             const localName = target.localName;
@@ -970,18 +981,24 @@
             this.#domObserver = new MutationObserver((mutationsList) => {
                 let hasRemovedNodes = false;
                 let hasAddedNodes = false;
+                let hasScanCandidate = false;
+                const shouldScan = this.#requestedActivation;
                 for (const mutation of mutationsList) {
                     if (mutation.type === 'attributes') {
                         if (this.#shouldQueueAttributeTarget(mutation.target)) {
                             hasAddedNodes = true;
+                            hasScanCandidate = true;
                         }
                     } else {
                         if (mutation.addedNodes.length) {
                             hasAddedNodes = true;
+                            if (shouldScan && !hasScanCandidate) {
+                                hasScanCandidate = this.#hasRelevantMutationNodes(mutation.addedNodes);
+                            }
                         }
                         if (mutation.removedNodes.length) hasRemovedNodes = true;
                     }
-                    if (hasAddedNodes && hasRemovedNodes) break;
+                    if (hasAddedNodes && hasRemovedNodes && (!shouldScan || hasScanCandidate)) break;
                 }
 
                 // OFF 상태에서는 새 DOM의 ShadowRoot/하위 요소를 매번 전수
@@ -1002,7 +1019,7 @@
                 }
                 if (hasAddedNodes) {
                     this.#audioProcessor.handleAddedNodes();
-                    if (this.#requestedActivation) {
+                    if (shouldScan && hasScanCandidate) {
                         // Consume mutation nodes lazily; the bounded queue can
                         // stop without copying every node in a huge batch.
                         const isMediaAttribute = target => this.#shouldQueueAttributeTarget(target);
