@@ -714,12 +714,18 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!first || !second || typeof first !== 'object' || typeof second !== 'object' ||
             Array.isArray(first) !== Array.isArray(second)) return false;
         if (Array.isArray(first)) {
-            return first.length === second.length && first.every((value, index) =>
-                sameStorageValue(value, second[index]));
+            if (first.length !== second.length) return false;
+            for (let index = 0; index < first.length; index++) {
+                if (index in first && !sameStorageValue(first[index], second[index])) return false;
+            }
+            return true;
         }
         const keys = Object.keys(first);
-        return keys.length === Object.keys(second).length && keys.every(key =>
-            hasOwn(second, key) && sameStorageValue(first[key], second[key]));
+        if (keys.length !== Object.keys(second).length) return false;
+        for (const key of keys) {
+            if (!hasOwn(second, key) || !sameStorageValue(first[key], second[key])) return false;
+        }
+        return true;
     };
 
     const replaceKnownStorageKeys = async (storageArea, knownKeys, desiredData, previousData) => {

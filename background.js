@@ -297,11 +297,10 @@ function getZonedDateTimeParts(now = Date.now(), timeZone = EXCHANGE_RATE_PUBLIC
     hourCycle: 'h23'
   });
   if (timeZone === EXCHANGE_RATE_PUBLICATION_TIME_ZONE) exchangeRatePublicationFormatter = formatter;
-  const parts = Object.fromEntries(
-    formatter.formatToParts(new Date(now))
-      .filter((part) => part.type !== 'literal')
-      .map((part) => [part.type, Number(part.value)])
-  );
+  const parts = {};
+  for (const part of formatter.formatToParts(new Date(now))) {
+    if (part.type !== 'literal') parts[part.type] = Number(part.value);
+  }
 
   if (![parts.year, parts.month, parts.day, parts.hour, parts.minute].every(Number.isFinite)) {
     throw new Error('Could not determine exchange-rate publication time.');
@@ -348,19 +347,28 @@ function isTargetBusinessDayUtc(date) {
   return daysFromEaster !== -2 && daysFromEaster !== 1;
 }
 
+let latestExchangeRateDateMemo;
 function getExpectedLatestExchangeRateDate(now = Date.now()) {
   const parts = getZonedDateTimeParts(now);
   const minutesSinceMidnight = (parts.hour * 60) + parts.minute;
+  const beforeCutoff = minutesSinceMidnight < EXCHANGE_RATE_PUBLICATION_CUTOFF_MINUTES;
+  const memo = latestExchangeRateDateMemo;
+  // Re-read the actual local date and cutoff on every call, including clock
+  // changes and DST. Only reuse the deterministic holiday calculation.
+  if (memo && memo.year === parts.year && memo.month === parts.month &&
+      memo.day === parts.day && memo.beforeCutoff === beforeCutoff) return memo.result;
   const candidate = new Date(Date.UTC(parts.year, parts.month - 1, parts.day));
 
   // 당일 게시 시각 전에는 직전 TARGET 영업일의 고시 환율이 최신입니다.
-  if (minutesSinceMidnight < EXCHANGE_RATE_PUBLICATION_CUTOFF_MINUTES) {
+  if (beforeCutoff) {
     candidate.setUTCDate(candidate.getUTCDate() - 1);
   }
   while (!isTargetBusinessDayUtc(candidate)) {
     candidate.setUTCDate(candidate.getUTCDate() - 1);
   }
-  return formatUtcDate(candidate);
+  const result = formatUtcDate(candidate);
+  latestExchangeRateDateMemo = { year: parts.year, month: parts.month, day: parts.day, beforeCutoff, result };
+  return result;
 }
 
 function isExchangeRateDataCurrent(table, now = Date.now()) {
@@ -2132,7 +2140,7 @@ chrome.tabs.onCreated.addListener(async (tab) => {
   }
 });
 
-// A status-only completion for an already indexed, globally unique URL
+// A status-only completion for an already indexed, window-unique URL
 // cannot start duplicate cleanup. The event's Tab is sufficient for this
 // no-op only; changes, pending navigation, and uncertain state retain the
 // live tabs.get() path below. In particular, never use it to authorize a close.
@@ -2140,12 +2148,21 @@ function isKnownUniqueCompletion(tabId, changeInfo, tab) {
   if (!tabCacheInitialized || changeInfo.url || changeInfo.status !== 'complete' ||
       !tab || tab.id !== tabId || tab.status !== 'complete' ||
       pendingTabUpdateTokens.has(tabId) || tabManager.pendingDuplicateNavigation.has(tabId) ||
-      tabManager.pendingDuplicateRemovals.has(tabId) || tabManager.duplicateOperationQueues.size ||
+      tabManager.pendingDuplicateRemovals.has(tabId) ||
       tabManager._hasPendingTabNavigation(tab)) return false;
   const cached = tabManager.urlCache.get(tabId);
   if (!cached || cached.windowId !== tab.windowId || cached.url.href !== tab.url) return false;
   const bucket = tabManager.reverseUrlLookup.get(cached.url.href);
-  return bucket?.size === 1 && bucket.has(tabId);
+  if (bucket?.get(tabId)?.windowId !== tab.windowId) return false;
+  // Cleanup is keyed by window and URL, not globally. Unrelated queues and
+  // the same page in another window cannot authorize closing this tab.
+  if (tabManager.duplicateOperationQueues.size &&
+      tabManager.duplicateOperationQueues.has(`${tab.windowId}\u0000${cached.url.href}`)) return false;
+  if (bucket.size === 1) return true;
+  for (const entry of bucket.values()) {
+    if (entry.tabId !== tabId && entry.windowId === tab.windowId) return false;
+  }
+  return true;
 }
 
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {

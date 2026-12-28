@@ -1119,13 +1119,17 @@ document.addEventListener('DOMContentLoaded', function() {
             const safeMap = Object.create(null);
             if (!value || typeof value !== 'object' || Array.isArray(value)) return safeMap;
 
+            let usedNames, nextSuffixByBase;
             for (const [key, list] of Object.entries(value)) {
                 let normalizedName = normalizeListName(key);
                 if (!isValidListName(normalizedName)) continue;
                 if (!list || typeof list !== 'object' || Array.isArray(list) || typeof list.urls !== 'string') continue;
                 if (hasOwnListKey(safeMap, normalizedName)) {
-                    normalizedName = generateUniqueListName(normalizedName, Object.keys(safeMap));
+                    usedNames ??= new Set(Object.keys(safeMap));
+                    nextSuffixByBase ??= new Map();
+                    normalizedName = generateUniqueListName(normalizedName, usedNames, nextSuffixByBase);
                 }
+                usedNames?.add(normalizedName);
                 safeMap[normalizedName] = {
                     urls: list.urls,
                     createdAt: typeof list.createdAt === 'string' ? list.createdAt : new Date().toISOString()
@@ -1137,9 +1141,20 @@ document.addEventListener('DOMContentLoaded', function() {
         const countStoredUrlLines = (urlsText) => {
             if (typeof urlsText !== 'string' || urlsText.length === 0) return 0;
 
-            // Count nonempty lines without allocating a string or match per line.
-            // Both characters in CRLF are boundaries, and the empty line is ignored.
+            // URL editor text normally uses LF. Native indexOf skips a long
+            // URL in one operation, with no per-line substring allocation.
             let count = 0;
+            if (!urlsText.includes('\r')) {
+                let start = 0;
+                let end;
+                while ((end = urlsText.indexOf('\n', start)) !== -1) {
+                    if (end > start) count++;
+                    start = end + 1;
+                }
+                return count + (start < urlsText.length ? 1 : 0);
+            }
+            // Mixed legacy CR/LF input keeps the original boundary behavior.
+            // Both characters in CRLF are boundaries; the empty line is ignored.
             let lineStart = 0;
             for (let index = 0; index < urlsText.length; index += 1) {
                 const character = urlsText.charCodeAt(index);
@@ -2259,7 +2274,7 @@ document.addEventListener('DOMContentLoaded', function() {
             if (!lists || loadGeneration !== savedListLoadGeneration) return false;
             const listNames = Object.keys(lists);
             const currentSelectionInDropdown = UI.savedListsDropdown ? UI.savedListsDropdown.value : '';
-            const loadedListWasRemoved = Boolean(state.loadedListName) && !listNames.includes(state.loadedListName);
+            const loadedListWasRemoved = Boolean(state.loadedListName) && !hasOwnListKey(lists, state.loadedListName);
 
             if (loadedListWasRemoved) {
                 // A backup restore or another pending operation can remove the
@@ -2286,18 +2301,20 @@ document.addEventListener('DOMContentLoaded', function() {
             }
 
             if (UI.savedListsDropdown) {
-                UI.savedListsDropdown.replaceChildren(new Option(CONFIG.TEXT.SELECT_LIST_PLACEHOLDER, ''));
+                const options = document.createDocumentFragment();
+                options.appendChild(new Option(CONFIG.TEXT.SELECT_LIST_PLACEHOLDER, ''));
                 listNames.sort().forEach(name => {
                     const urlCount = countStoredUrlLines(lists[name]?.urls);
                     const option = document.createElement('option');
                     option.value = name;
                     option.textContent = `${name} (${urlCount}개)`;
-                    UI.savedListsDropdown.appendChild(option);
+                    options.appendChild(option);
                 });
+                UI.savedListsDropdown.replaceChildren(options);
 
-                if (state.loadedListName && listNames.includes(state.loadedListName)) {
+                if (state.loadedListName && hasOwnListKey(lists, state.loadedListName)) {
                     UI.savedListsDropdown.value = state.loadedListName;
-                } else if (!loadedListWasRemoved && listNames.includes(currentSelectionInDropdown)) {
+                } else if (!loadedListWasRemoved && hasOwnListKey(lists, currentSelectionInDropdown)) {
                      UI.savedListsDropdown.value = currentSelectionInDropdown;
                 }
             }
@@ -4780,13 +4797,13 @@ document.addEventListener('DOMContentLoaded', function() {
 
         for (let index = 0; index < inspectionCount; index += 1) {
           const session = value[index];
-          if (!isValidSession(session, urlCache)) {
-            hasInvalidData = true;
-            continue;
-          }
-
-          const sessionIdKey = String(session.id);
-          if (seenSessionIds.has(sessionIdKey)) {
+          // Only a previously accepted ID can be rejected early. An invalid
+          // first record never hides a later valid record with the same ID.
+          const rawId = session?.id;
+          const sessionIdKey = typeof rawId === 'string' || typeof rawId === 'number'
+            ? String(rawId) : null;
+          if ((sessionIdKey !== null && seenSessionIds.has(sessionIdKey)) ||
+              !isValidSession(session, urlCache)) {
             hasInvalidData = true;
             continue;
           }

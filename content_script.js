@@ -9,8 +9,13 @@ function lunaToolsHasProtectedRole(value, includeControls, allowNonEditableContr
     'listbox', 'option', 'menu', 'menubar', 'menuitem', 'menuitemcheckbox',
     'menuitemradio', 'radio', 'radiogroup', 'tab', 'tablist', 'tree', 'treegrid', 'treeitem'
   ]);
-  return value.toLowerCase().split(/\s+/).some(role => lunaToolsInputRoles.has(role) ||
-    (!allowNonEditableControls && role === 'application') || (includeControls && lunaToolsControlRoles.has(role)));
+  const role = value.toLowerCase();
+  if (!/\s/.test(role)) {
+    return lunaToolsInputRoles.has(role) || (!allowNonEditableControls && role === 'application') ||
+      (includeControls && lunaToolsControlRoles.has(role));
+  }
+  return role.split(/\s+/).some(token => lunaToolsInputRoles.has(token) ||
+    (!allowNonEditableControls && token === 'application') || (includeControls && lunaToolsControlRoles.has(token)));
 }
 function lunaToolsIsProtectedInputEvent(event, { includeControls = false, includeActiveElement = true, allowNonEditableControls = false } = {}) {
   if (String(document.designMode).toLowerCase() === 'on') return true;
@@ -1421,11 +1426,21 @@ async function lunaToolsWriteTextToClipboard(text) {
 
   // The manifest injects this script in every frame. Keep the listener in
   // its original position but build video state only when a shortcut is used.
-  let pipHandler;
+  let pipHandler, rotator;
+  // Both media shortcuts used document capture and disjoint modifiers.
+  // One common guard avoids a second callback on all ordinary key presses,
+  // including keys inside iframes. Preserve each action's own propagation.
   document.addEventListener('keydown', event => {
-    if (!event.ctrlKey || !event.shiftKey || event.altKey || event.metaKey ||
-        !event.isTrusted || event.repeat || event.defaultPrevented || event.isComposing ||
-        (event.code !== 'KeyP' && event.key?.toUpperCase() !== 'P')) return;
+    if (!event.ctrlKey || !event.shiftKey || event.metaKey ||
+        !event.isTrusted || event.repeat || event.defaultPrevented || event.isComposing) return;
+    if (event.altKey) {
+      if (event.code !== 'KeyR' ||
+          lunaToolsIsProtectedInputEvent(event, { allowNonEditableControls: true })) return;
+      rotator ??= createVideoRotator();
+      rotator.rotate(event);
+      return;
+    }
+    if (event.code !== 'KeyP' && event.key?.toUpperCase() !== 'P') return;
     if (lunaToolsIsProtectedInputEvent(event, { allowNonEditableControls: true })) return;
     event.preventDefault();
     event.stopPropagation();
@@ -5117,15 +5132,6 @@ async function lunaToolsWriteTextToClipboard(text) {
     void handlers.handleUnifiedConvertAction();
   }
   document.addEventListener('keydown', startTextConverter);
-
-  let rotator;
-  document.addEventListener('keydown', event => {
-    if (!event.ctrlKey || !event.shiftKey || !event.altKey || event.metaKey ||
-        event.code !== 'KeyR' || !event.isTrusted || event.repeat || event.defaultPrevented || event.isComposing ||
-        lunaToolsIsProtectedInputEvent(event, { allowNonEditableControls: true })) return;
-    rotator ??= createVideoRotator();
-    rotator.rotate(event);
-  }, true);
 
   function createVideoRotator() {
     class VideoRotator {

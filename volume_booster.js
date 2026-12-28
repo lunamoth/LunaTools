@@ -377,8 +377,10 @@
             // processor. Walking every descendant of every added DOM subtree here
             // duplicated the debounced new-media scan and could synchronously stall
             // large SPAs even after the booster had been turned off.
-            const trackedRefs = new Set(this.#pendingDetachedMediaRefs);
-            for (const mediaRef of this.#disconnectedMediaRefs) trackedRefs.add(mediaRef);
+            // Each lifecycle creates its own WeakRef objects, so the sets
+            // cannot contain the same reference. Keep snapshot semantics while
+            // avoiding a new hash table and rehashing every tracked reference.
+            const trackedRefs = [...this.#pendingDetachedMediaRefs, ...this.#disconnectedMediaRefs];
             for (const mediaRef of trackedRefs) {
                 const media = mediaRef.deref();
                 if (!media || !media.isConnected) continue;

@@ -345,7 +345,12 @@
                 if (!href.trim()) return null;
 
                 try {
-                    const url = new URL(href, link.baseURI || document.baseURI);
+                    // A native HTML anchor already serialized an absolute web
+                    // URL. The base is unnecessary for this common case; SVG,
+                    // unusual hrefs and relative inputs retain the original path.
+                    const url = link instanceof HTMLAnchorElement &&
+                        (href.startsWith('https://') || href.startsWith('http://'))
+                        ? new URL(href) : new URL(href, link.baseURI || document.baseURI);
                     const urlHref = url.href;
                     const hashIndex = urlHref.indexOf('#');
                     if (hashIndex >= 0) {
@@ -602,13 +607,19 @@
             #updateVisuals() {
                 const { clientX, clientY } = this.#lastMouseEvent;
                 const { left, right, top, bottom } = this.#getSelectionRect();
-                this.#selectionBox.style.left = `${left}px`;
-                this.#selectionBox.style.top = `${top}px`;
-                this.#selectionBox.style.width = `${right - left}px`;
-                this.#selectionBox.style.height = `${bottom - top}px`;
-
-                this.#actionIndicator.style.left = `${clientX}px`;
-                this.#actionIndicator.style.top = `${clientY}px`;
+                const boxStyle = this.#selectionBox.style;
+                const indicatorStyle = this.#actionIndicator.style;
+                const boxLeft = `${left}px`, boxTop = `${top}px`;
+                const boxWidth = `${right - left}px`, boxHeight = `${bottom - top}px`;
+                const indicatorLeft = `${clientX}px`, indicatorTop = `${clientY}px`;
+                // Read the current inline declarations, not a stale rectangle
+                // cache: a page may change our overlay between animation frames.
+                if (boxStyle.left !== boxLeft || boxStyle.getPropertyPriority('left')) boxStyle.left = boxLeft;
+                if (boxStyle.top !== boxTop || boxStyle.getPropertyPriority('top')) boxStyle.top = boxTop;
+                if (boxStyle.width !== boxWidth || boxStyle.getPropertyPriority('width')) boxStyle.width = boxWidth;
+                if (boxStyle.height !== boxHeight || boxStyle.getPropertyPriority('height')) boxStyle.height = boxHeight;
+                if (indicatorStyle.left !== indicatorLeft || indicatorStyle.getPropertyPriority('left')) indicatorStyle.left = indicatorLeft;
+                if (indicatorStyle.top !== indicatorTop || indicatorStyle.getPropertyPriority('top')) indicatorStyle.top = indicatorTop;
             }
 
             #getFinalSelectedLinks() {
