@@ -27,6 +27,8 @@
     const parseHostnameRule = (rawRule) => {
         const entry = String(rawRule || '').trim();
         if (!entry) return null;
+        const domain = lunaToolsPlainDomain(entry);
+        if (domain) return domain;
 
         const hasHttpScheme = /^https?:\/\//i.test(entry);
         if (!hasHttpScheme && !isLikelyHostRule(entry)) return null;
@@ -1135,6 +1137,8 @@
             }
 
             #handleKeyDown(e) {
+                // After a completed drag, ordinary typing has nothing to cancel.
+                if (!this.#pendingActionTask && !this.#activeDelayedOpenController && !this.#hasStaleInteractionState()) return;
                 if (!e.isTrusted || e.key !== 'Escape') return;
 
                 // 실제 링크 선택 드래그를 취소하는 Esc만 확장이 소비합니다.

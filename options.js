@@ -94,7 +94,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const MAX_BACKUP_TOTAL_SESSION_TABS = 550000;
     const SUPPORTED_TAB_GROUP_COLORS = new Set(['grey', 'blue', 'red', 'yellow', 'green', 'pink', 'purple', 'cyan', 'orange']);
     const RESERVED_OBJECT_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
-    const HOSTNAME_LABEL_REGEX = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
+    const HOSTNAME_REGEX = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
     const IPV4_HOSTNAME_REGEX = /^(?:\d{1,3}\.){3}\d{1,3}$/;
     const IPV6_HOSTNAME_REGEX = /^\[[0-9a-f:.]+\]$/i;
     const CONTROL_CHARACTER_REGEX = /[\u0000-\u001F\u007F]/u;
@@ -393,7 +393,8 @@ document.addEventListener('DOMContentLoaded', () => {
     };
 
     const isValidBackupHostname = (hostname) => {
-        const normalizedHostname = String(hostname || '').trim().toLowerCase().replace(/\.+$/, '');
+        // All callers pass an HTTP(S) URL.hostname. Keep the trailing-dot rule.
+        const normalizedHostname = hostname.endsWith('.') ? hostname.replace(/\.+$/, '') : hostname;
         if (!normalizedHostname || normalizedHostname.length > 253) return false;
         if (normalizedHostname === 'localhost') return true;
         if (IPV6_HOSTNAME_REGEX.test(normalizedHostname)) return true;
@@ -406,11 +407,10 @@ document.addEventListener('DOMContentLoaded', () => {
             });
         }
 
-        const labels = normalizedHostname.split('.');
-        return labels.every(label => HOSTNAME_LABEL_REGEX.test(label));
+        return HOSTNAME_REGEX.test(normalizedHostname);
     };
 
-    const normalizeSafeSessionUrl = (url) => {
+    const normalizeSafeSessionUrl = (url, validation) => {
         if (typeof url !== 'string') return null;
         const trimmedUrl = url.trim();
         if (!trimmedUrl || trimmedUrl.length > MAX_SESSION_URL_LENGTH || SESSION_URL_CONTROL_CHARACTER_REGEX.test(trimmedUrl)) return null;
@@ -420,7 +420,11 @@ document.addEventListener('DOMContentLoaded', () => {
             if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
             if (parsed.href.length > MAX_SESSION_URL_LENGTH) return null;
             if (parsed.username || parsed.password) return null;
-            if (!isValidBackupHostname(parsed.hostname)) return null;
+            const hostname = parsed.hostname;
+            if (validation.validHost !== hostname) {
+                if (!isValidBackupHostname(hostname)) return null;
+                validation.validHost = hostname;
+            }
             return parsed.href;
         } catch (_) {
             return null;
@@ -513,6 +517,8 @@ document.addEventListener('DOMContentLoaded', () => {
         let totalTabCount = 0;
         const seenSessionIds = new Set();
         const urlCache = new Map();
+        // Reuse only the last validated hostname within this backup.
+        const validation = { validHost: null };
         return value.map((session, sessionIndex) => {
             const sessionName = typeof session?.name === 'string' ? session.name.trim() : '';
             const validSession = isRecord(session) &&
@@ -550,29 +556,34 @@ document.addEventListener('DOMContentLoaded', () => {
                 // Repeated snapshots often contain many of the same tabs.
                 let normalizedUrl = urlCache.get(tab.url);
                 if (!normalizedUrl) {
-                    normalizedUrl = normalizeSafeSessionUrl(tab.url);
+                    normalizedUrl = normalizeSafeSessionUrl(tab.url, validation);
                     if (normalizedUrl && urlCache.size < 512) urlCache.set(tab.url, normalizedUrl);
                 }
+                const hasTitle = hasOwn(tab, 'title');
+                const hasPinned = hasOwn(tab, 'pinned');
+                const hasIncognito = hasOwn(tab, 'incognito');
+                const hasGroupId = hasOwn(tab, 'groupId');
+                const hasWindowId = hasOwn(tab, 'windowId');
                 const validTab = normalizedUrl &&
-                    (!hasOwn(tab, 'title') || typeof tab.title === 'string') &&
-                    (!hasOwn(tab, 'pinned') || typeof tab.pinned === 'boolean') &&
-                    (!hasOwn(tab, 'incognito') || typeof tab.incognito === 'boolean') &&
-                    (!hasOwn(tab, 'groupId') || (Number.isSafeInteger(tab.groupId) && tab.groupId >= -1)) &&
-                    (!hasOwn(tab, 'windowId') || Number.isInteger(tab.windowId));
+                    (!hasTitle || typeof tab.title === 'string') &&
+                    (!hasPinned || typeof tab.pinned === 'boolean') &&
+                    (!hasIncognito || typeof tab.incognito === 'boolean') &&
+                    (!hasGroupId || (Number.isSafeInteger(tab.groupId) && tab.groupId >= -1)) &&
+                    (!hasWindowId || Number.isInteger(tab.windowId));
 
                 if (!validTab) {
                     throw new Error(`${sessionIndex + 1}번째 세션의 ${tabIndex + 1}번째 탭 데이터가 올바르지 않습니다.`);
                 }
 
                 const normalizedTab = { url: normalizedUrl };
-                if (hasOwn(tab, 'title')) normalizedTab.title = tab.title;
-                if (hasOwn(tab, 'pinned')) normalizedTab.pinned = tab.pinned;
-                if (hasOwn(tab, 'incognito')) normalizedTab.incognito = tab.incognito;
-                if (hasOwn(tab, 'groupId')) normalizedTab.groupId = tab.groupId;
-                if (hasOwn(tab, 'windowId')) normalizedTab.windowId = tab.windowId;
-                const tabContext = `${sessionIndex + 1}번째 세션의 ${tabIndex + 1}번째 탭`;
-                const groupId = hasOwn(tab, 'groupId') ? tab.groupId : -1;
+                if (hasTitle) normalizedTab.title = tab.title;
+                if (hasPinned) normalizedTab.pinned = tab.pinned;
+                if (hasIncognito) normalizedTab.incognito = tab.incognito;
+                if (hasGroupId) normalizedTab.groupId = tab.groupId;
+                if (hasWindowId) normalizedTab.windowId = tab.windowId;
+                const groupId = hasGroupId ? tab.groupId : -1;
                 if (groupId >= 0) {
+                    const tabContext = `${sessionIndex + 1}번째 세션의 ${tabIndex + 1}번째 탭`;
                     if (tab.pinned === true) {
                         throw new Error(`${tabContext}은 고정 탭과 탭 그룹 상태를 동시에 가질 수 없습니다.`);
                     }
@@ -583,6 +594,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     );
                 } else if (hasOwn(tab, 'groupInfo')) {
                     if (tab.groupInfo !== null && tab.groupInfo !== undefined) {
+                        const tabContext = `${sessionIndex + 1}번째 세션의 ${tabIndex + 1}번째 탭`;
                         throw new Error(`${tabContext}의 탭 그룹 데이터가 그룹 ID와 일치하지 않습니다.`);
                     }
                     normalizedTab.groupInfo = null;

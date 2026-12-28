@@ -35,7 +35,7 @@ const MAX_OPEN_TAB_URL_LENGTH = 2048;
 const MAX_OPEN_TABS_REQUEST_PAYLOAD_CHARS = MAX_OPEN_TABS_PER_MESSAGE * MAX_OPEN_TAB_URL_LENGTH;
 const SAFE_WEB_PROTOCOLS = new Set(['http:', 'https:']);
 const URL_CONTROL_CHARACTER_REGEX = /[\u0000-\u001F\u007F]/u;
-const HOSTNAME_LABEL_REGEX = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
+const HOSTNAME_REGEX = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
 const IPV4_HOSTNAME_REGEX = /^(?:\d{1,3}\.){3}\d{1,3}$/;
 const IPV6_HOSTNAME_REGEX = /^\[[0-9a-f:.]+\]$/i;
 const RECONCILE_TAB_REFERENCES_ACTION = 'reconcileTabReferences';
@@ -57,7 +57,8 @@ function normalizeCurrencyCode(value) {
 }
 
 function isValidOpenTabHostname(hostname) {
-  const normalizedHostname = String(hostname || '').trim().toLowerCase().replace(/\.+$/, '');
+  // All callers pass an HTTP(S) URL.hostname. Keep the trailing-dot rule.
+  const normalizedHostname = hostname.endsWith('.') ? hostname.replace(/\.+$/, '') : hostname;
   if (!normalizedHostname || normalizedHostname.length > 253) return false;
   if (normalizedHostname === 'localhost') return true;
   if (IPV6_HOSTNAME_REGEX.test(normalizedHostname)) return true;
@@ -70,8 +71,7 @@ function isValidOpenTabHostname(hostname) {
     });
   }
 
-  const labels = normalizedHostname.split('.');
-  return labels.every(label => HOSTNAME_LABEL_REGEX.test(label));
+  return HOSTNAME_REGEX.test(normalizedHostname);
 }
 
 function normalizeOpenTabUrl(rawUrl, requestState = null) {
@@ -349,14 +349,18 @@ function isTargetBusinessDayUtc(date) {
 
 let latestExchangeRateDateMemo;
 function getExpectedLatestExchangeRateDate(now = Date.now()) {
+  // A single response can check freshness several times in the same millisecond.
+  // Re-evaluate the Berlin clock as soon as the timestamp changes.
+  const memo = latestExchangeRateDateMemo;
+  if (memo && Number.isFinite(now) && memo.at === now) return memo.result;
   const parts = getZonedDateTimeParts(now);
   const minutesSinceMidnight = (parts.hour * 60) + parts.minute;
   const beforeCutoff = minutesSinceMidnight < EXCHANGE_RATE_PUBLICATION_CUTOFF_MINUTES;
-  const memo = latestExchangeRateDateMemo;
-  // Re-read the actual local date and cutoff on every call, including clock
-  // changes and DST. Only reuse the deterministic holiday calculation.
   if (memo && memo.year === parts.year && memo.month === parts.month &&
-      memo.day === parts.day && memo.beforeCutoff === beforeCutoff) return memo.result;
+      memo.day === parts.day && memo.beforeCutoff === beforeCutoff) {
+    memo.at = now;
+    return memo.result;
+  }
   const candidate = new Date(Date.UTC(parts.year, parts.month - 1, parts.day));
 
   // 당일 게시 시각 전에는 직전 TARGET 영업일의 고시 환율이 최신입니다.
@@ -367,7 +371,7 @@ function getExpectedLatestExchangeRateDate(now = Date.now()) {
     candidate.setUTCDate(candidate.getUTCDate() - 1);
   }
   const result = formatUtcDate(candidate);
-  latestExchangeRateDateMemo = { year: parts.year, month: parts.month, day: parts.day, beforeCutoff, result };
+  latestExchangeRateDateMemo = { at: now, year: parts.year, month: parts.month, day: parts.day, beforeCutoff, result };
   return result;
 }
 
@@ -466,20 +470,13 @@ function isExchangeRateTableFresh(table, now = Date.now()) {
   return age >= 0 && age < EXCHANGE_RATE_CACHE_DURATION_MS && isExchangeRateDataCurrent(table, now);
 }
 
-function calculateExchangeRate(table, fromCurrency, toCurrency) {
-  const normalizedTable = normalizeExchangeRateTable(table);
-  if (!normalizedTable) {
+// Both storage and fetch paths validate the complete table before returning
+// it. The caller has already normalized the codes and handled equal pairs.
+function calculateNormalizedExchangeRate(normalizedTable, from, to) {
+  // A clock rollback can invalidate a previously accepted date while awaiting I/O.
+  if (!normalizedTable || !isValidExchangeRateDate(normalizedTable.date)) {
     throw new Error('API response error: Invalid exchange-rate table.');
   }
-
-  const from = normalizeCurrencyCode(fromCurrency);
-  const to = normalizeCurrencyCode(toCurrency);
-
-  if (!CURRENCY_CODE_REGEX.test(from) || !CURRENCY_CODE_REGEX.test(to)) {
-    throw new Error('Invalid currency code.');
-  }
-  if (from === to) return 1;
-
   const fromRate = normalizedTable.rates[from];
   const toRate = normalizedTable.rates[to];
   if (!isPositiveFiniteNumber(fromRate)) {
@@ -690,7 +687,7 @@ async function getExchangeRateForResponse(fromCurrency, toCurrency, { forceRefre
   }
 
   return {
-    rate: calculateExchangeRate(table, from, to),
+    rate: calculateNormalizedExchangeRate(table, from, to),
     date: table.date,
     timestamp: table.timestamp,
     stale,
@@ -875,10 +872,10 @@ function isSplitViewTab(tab) {
   return Number.isInteger(tab.splitViewId) && tab.splitViewId >= 0;
 }
 
-async function mayMoveTabIndividually(id, sourceWindowId, expectedPinned) {
+async function getMovableTab(id, sourceWindowId, expectedPinned) {
   const tab = await chrome.tabs.get(id);
   return tab.windowId === sourceWindowId && Boolean(tab.pinned) === expectedPinned &&
-    !(tab.groupId >= 0) && !isSplitViewTab(tab);
+    !(tab.groupId >= 0) && !isSplitViewTab(tab) ? tab : null;
 }
 
 class TabManager {
@@ -997,23 +994,26 @@ class TabManager {
       this.windowTabIds.set(windowId, windowIds);
     }
     windowIds.add(tabId);
-    this.urlCache.set(tabId, { url: parsedUrl, windowId });
-
+    // Share a single record between indexes for the common one-tab URL.
+    // Only URLs with multiple tabs need a separate ordered Map.
+    const entry = { tabId, url: parsedUrl, windowId };
+    this.urlCache.set(tabId, entry);
     const urlKey = parsedUrl.href;
-    let entries = this.reverseUrlLookup.get(urlKey);
-    if (!entries) {
-      entries = new Map();
+    const bucket = this.reverseUrlLookup.get(urlKey);
+    if (bucket instanceof Map) {
+      bucket.set(tabId, entry);
+    } else if (!bucket || bucket.tabId === tabId) {
+      this.reverseUrlLookup.set(urlKey, entry);
+    } else {
+      const entries = new Map();
+      entries.set(bucket.tabId, bucket);
+      entries.set(tabId, entry);
       this.reverseUrlLookup.set(urlKey, entries);
     }
+  }
 
-    const existingEntry = entries.get(tabId);
-    if (existingEntry) {
-      if (existingEntry.windowId !== windowId) {
-        existingEntry.windowId = windowId;
-      }
-    } else {
-      entries.set(tabId, { tabId, windowId });
-    }
+  _urlEntries(bucket) {
+    return bucket instanceof Map ? bucket.values() : (bucket ? [bucket] : []);
   }
 
   _removeUrlFromCache(tabId, urlInstanceOrString) {
@@ -1039,10 +1039,12 @@ class TabManager {
     const entries = this.reverseUrlLookup.get(urlKey);
     if (!entries) return;
 
-    // Keyed buckets retain insertion order without scanning/copying all
-    // same-URL entries for each tab update or removal.
-    if (entries.delete(tabId) && entries.size === 0) {
-      this.reverseUrlLookup.delete(urlKey);
+    if (!(entries instanceof Map)) {
+      if (entries.tabId === tabId) this.reverseUrlLookup.delete(urlKey);
+      return;
+    }
+    if (entries.delete(tabId) && entries.size === 1) {
+      this.reverseUrlLookup.set(urlKey, entries.values().next().value);
     }
   }
 
@@ -1224,8 +1226,13 @@ class TabManager {
               members.some(tab => isSplitViewTab(tab) || !expectedMembers.has(tab.id))) return;
           moved = await chrome.tabGroups.move(unit.id, { index: targetIndex });
         } else if (typeof unit.id === 'number') {
-          if (!(await mayMoveTabIndividually(unit.id, windowId, false))) return;
-          moved = await chrome.tabs.move(unit.id, { index: targetIndex });
+          const liveTab = await getMovableTab(unit.id, windowId, false);
+          if (!liveTab) return;
+          // Earlier moves shift later indices. Skip only a verified no-op,
+          // never a move inferred from the original sort snapshot.
+          if (liveTab.index !== targetIndex) {
+            moved = await chrome.tabs.move(unit.id, { index: targetIndex });
+          }
         }
         const result = Array.isArray(moved) ? moved[0] : moved;
         if (result && result.windowId !== windowId) return;
@@ -1321,7 +1328,7 @@ class TabManager {
     const bucket = this.reverseUrlLookup.get(href);
     // A normal unique page has no active duplicate queue at all. Avoid
     // constructing the composite key for every completed navigation.
-    const isUnique = !bucket || (bucket.size === 1 && bucket.has(currentTab.id));
+    const isUnique = !bucket || bucket.tabId === currentTab.id;
     if (isUnique && this.duplicateOperationQueues.size === 0) return;
     const lockKey = `${currentTab.windowId}\u0000${href}`;
     // Pending operations still use the original path, and candidates
@@ -1331,7 +1338,7 @@ class TabManager {
       // singleton belonging to another tab or an already queued operation.
       if (isUnique) return;
       let hasCandidate = false;
-      for (const entry of bucket.values()) {
+      for (const entry of this._urlEntries(bucket)) {
         if (entry.windowId === currentTab.windowId && entry.tabId !== currentTab.id) {
           hasCandidate = true;
           break;
@@ -1342,7 +1349,7 @@ class TabManager {
 
     return this._runDuplicateOperationSerially(lockKey, async () => {
       const candidateTabIds = new Set([currentTab.id]);
-      for (const entry of this.reverseUrlLookup.get(parsedUrl.href)?.values() || []) {
+      for (const entry of this._urlEntries(this.reverseUrlLookup.get(href))) {
         if (entry.windowId === currentTab.windowId) candidateTabIds.add(entry.tabId);
       }
       if (candidateTabIds.size <= 1) return;
@@ -1763,7 +1770,7 @@ class TabManager {
           // the next tab. Recheck before moving it out of its source window.
           for (const tabDetail of pinnedTabsToMove) {
               try {
-                  if (!(await mayMoveTabIndividually(tabDetail.id, tabDetail.windowId, true))) continue;
+                  if (!(await getMovableTab(tabDetail.id, tabDetail.windowId, true))) continue;
                   let movedTab = await chrome.tabs.move(tabDetail.id, { windowId: targetWindowId, index: nextPinnedInsertIndex });
                   if (movedTab?.pinned === false && typeof movedTab.id === 'number') {
                       const repinnedTab = await chrome.tabs.update(movedTab.id, { pinned: true });
@@ -1787,7 +1794,7 @@ class TabManager {
                           members.some(tab => isSplitViewTab(tab) || !expectedMembers.has(tab.id))) continue;
                       await chrome.tabGroups.move(moveUnit.id, { windowId: targetWindowId, index: -1 });
                   } else {
-                      if (!(await mayMoveTabIndividually(moveUnit.id, moveUnit.windowId, false))) continue;
+                      if (!(await getMovableTab(moveUnit.id, moveUnit.windowId, false))) continue;
                       await chrome.tabs.move(moveUnit.id, { windowId: targetWindowId, index: -1 });
                   }
               } catch (err) {
@@ -2153,21 +2160,26 @@ function isKnownUniqueCompletion(tabId, changeInfo, tab) {
   const cached = tabManager.urlCache.get(tabId);
   if (!cached || cached.windowId !== tab.windowId || cached.url.href !== tab.url) return false;
   const bucket = tabManager.reverseUrlLookup.get(cached.url.href);
-  if (bucket?.get(tabId)?.windowId !== tab.windowId) return false;
+  if (!bucket || (bucket instanceof Map ? bucket.get(tabId) : bucket) !== cached) return false;
   // Cleanup is keyed by window and URL, not globally. Unrelated queues and
   // the same page in another window cannot authorize closing this tab.
   if (tabManager.duplicateOperationQueues.size &&
       tabManager.duplicateOperationQueues.has(`${tab.windowId}\u0000${cached.url.href}`)) return false;
-  if (bucket.size === 1) return true;
+  if (!(bucket instanceof Map)) return true;
   for (const entry of bucket.values()) {
     if (entry.tabId !== tabId && entry.windowId === tab.windowId) return false;
   }
   return true;
 }
 
-chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  // Title, favicon, sound and other unrelated updates need no Promise.
   if (!changeInfo.url && changeInfo.status !== 'complete') return;
   if (isKnownUniqueCompletion(tabId, changeInfo, tab)) return;
+  return processTabUpdate(tabId, changeInfo);
+});
+
+async function processTabUpdate(tabId, changeInfo) {
   // A complete event can supersede the URL event while cache initialization
   // is pending; carry the navigation signal forward if it is still current.
   const token = {
@@ -2203,7 +2215,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   } finally {
     if (pendingTabUpdateTokens.get(tabId) === token) pendingTabUpdateTokens.delete(tabId);
   }
-});
+}
 
 if (chrome.tabs.onReplaced) {
   chrome.tabs.onReplaced.addListener(async (addedTabId, removedTabId) => {

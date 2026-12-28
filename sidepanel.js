@@ -680,12 +680,13 @@ document.addEventListener('DOMContentLoaded', function() {
 
         const OPENABLE_URL_PROTOCOLS = new Set(['http:', 'https:']);
         const URL_CONTROL_CHARACTER_REGEX = /[\u0000-\u001F\u007F]/u;
-        const HOSTNAME_LABEL_REGEX = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
+        const HOSTNAME_REGEX = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
         const IPV4_HOSTNAME_REGEX = /^(?:\d{1,3}\.){3}\d{1,3}$/;
         const IPV6_HOSTNAME_REGEX = /^\[[0-9a-f:.]+\]$/i;
 
         const isValidOpenableHostname = (hostname) => {
-            const normalizedHostname = String(hostname || '').trim().toLowerCase().replace(/\.+$/, '');
+            // All callers pass an HTTP(S) URL.hostname. Keep the trailing-dot rule.
+            const normalizedHostname = hostname.endsWith('.') ? hostname.replace(/\.+$/, '') : hostname;
             if (!normalizedHostname || normalizedHostname.length > 253) return false;
             if (normalizedHostname === 'localhost') return true;
             if (IPV6_HOSTNAME_REGEX.test(normalizedHostname)) return true;
@@ -698,8 +699,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 });
             }
 
-            const labels = normalizedHostname.split('.');
-            return labels.every(label => HOSTNAME_LABEL_REGEX.test(label));
+            return HOSTNAME_REGEX.test(normalizedHostname);
         };
 
         const normalizeUrlForOpening = (rawUrl, listState = null) => {
@@ -781,16 +781,20 @@ document.addEventListener('DOMContentLoaded', function() {
             let lineCount = 0;
             let lastYieldAt = performance.now();
 
+            // Only a yield can admit a user edit. Reading the full textarea
+            // every 256 lines can otherwise copy a large value many times.
+            // The synchronous visitor can still stop immediately at an import cap.
+            if (isCancelled()) return false;
             while (start <= text.length) {
-                if ((lineCount & 255) === 0 && isCancelled()) return false;
                 const end = lineBreak ? (lineBreak.exec(text)?.index ?? -1) : text.indexOf('\n', start);
-                visitLine(text.slice(start, end < 0 ? text.length : end));
+                if (visitLine(text.slice(start, end < 0 ? text.length : end)) === false) return false;
                 if (end < 0) break;
                 start = lineBreak ? lineBreak.lastIndex : end + 1;
                 lineCount++;
 
                 if ((lineCount & 255) === 0 && performance.now() - lastYieldAt >= 12) {
                     await new Promise(resolve => setTimeout(resolve, 0));
+                    if (isCancelled()) return false;
                     lastYieldAt = performance.now();
                 }
             }
@@ -916,13 +920,24 @@ document.addEventListener('DOMContentLoaded', function() {
                 // Blank and repeated lines need no storage; retain only the
                 // first occurrence of each trimmed line, in its original order.
                 const uniqueUrls = new Set();
+                let lineCount = 0;
+                let trimmedAny = false;
                 const completed = await visitUrlTextLines(snapshot.urls, line => {
                     const url = line.trim();
+                    lineCount++;
+                    if (url.length !== line.length) trimmedAny = true;
                     if (url) uniqueUrls.add(url);
                 }, isCancelled);
                 if (!completed || isCancelled() || uniqueUrls.size === 0) return;
 
-                const newValue = [...uniqueUrls].join('\n') + '\n';
+                // An unchanged LF list needs no second array or full-size join.
+                // Any internal blank, duplicate, trimming or CR forces a rebuild.
+                const endsWithLF = snapshot.urls.endsWith('\n');
+                const unchangedLines = !trimmedAny && uniqueUrls.size === lineCount - (endsWithLF ? 1 : 0) &&
+                    !snapshot.urls.includes('\r');
+                const newValue = unchangedLines
+                    ? (endsWithLF ? snapshot.urls : snapshot.urls + '\n')
+                    : [...uniqueUrls].join('\n') + '\n';
                 if (UI.urlInput.value !== newValue) {
                     UI.urlInput.value = newValue;
                     state.isDirty = true;
@@ -2994,13 +3009,13 @@ document.addEventListener('DOMContentLoaded', function() {
                 if (normalizedUrls.length >= CONFIG.MAX_IMPORT_URLS ||
                     normalizedTextLength + normalizedUrl.length + 1 > CONFIG.MAX_IMPORT_URL_TEXT_LENGTH) {
                     importLimitExceeded = true;
-                    return;
+                    return false;
                 }
 
                 seenUrls.add(normalizedUrl);
                 normalizedUrls.push(normalizedUrl);
                 normalizedTextLength += normalizedUrl.length + 1;
-            }, () => importLimitExceeded || isCancelled());
+            }, isCancelled);
             if (importLimitExceeded) return { importLimitExceeded: true };
             if (!completed) return null;
 
@@ -4424,7 +4439,7 @@ document.addEventListener('DOMContentLoaded', function() {
         }
       };
       
-      const SESSION_HOSTNAME_LABEL_REGEX = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
+      const SESSION_HOSTNAME_REGEX = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
       const SESSION_IPV4_HOSTNAME_REGEX = /^(?:\d{1,3}\.){3}\d{1,3}$/;
       const SESSION_IPV6_HOSTNAME_REGEX = /^\[[0-9a-f:.]+\]$/i;
       const SESSION_URL_CONTROL_CHARACTER_REGEX = /[\u0000-\u001F\u007F]/u;
@@ -4514,7 +4529,8 @@ document.addEventListener('DOMContentLoaded', function() {
       };
 
       const isValidSessionHostname = (hostname) => {
-        const normalizedHostname = String(hostname || '').trim().toLowerCase().replace(/\.+$/, '');
+        // All callers pass an HTTP(S) URL.hostname. Keep the trailing-dot rule.
+        const normalizedHostname = hostname.endsWith('.') ? hostname.replace(/\.+$/, '') : hostname;
         if (!normalizedHostname || normalizedHostname.length > 253) return false;
         if (normalizedHostname === 'localhost') return true;
         if (SESSION_IPV6_HOSTNAME_REGEX.test(normalizedHostname)) return true;
@@ -4527,11 +4543,11 @@ document.addEventListener('DOMContentLoaded', function() {
           });
         }
 
-        const labels = normalizedHostname.split('.');
-        return labels.every(label => SESSION_HOSTNAME_LABEL_REGEX.test(label));
+        return SESSION_HOSTNAME_REGEX.test(normalizedHostname);
       };
 
-      const normalizeSessionUrl = (url) => {
+      const createSessionUrlCache = () => ({ urls: new Map(), validHost: null });
+      const normalizeSessionUrl = (url, validation = null) => {
         if (typeof url !== 'string') return null;
         const trimmedUrl = url.trim();
         if (!trimmedUrl || trimmedUrl.length > CONSTANTS.LIMITS.TAB_URL_MAX_LENGTH || SESSION_URL_CONTROL_CHARACTER_REGEX.test(trimmedUrl)) return null;
@@ -4541,7 +4557,11 @@ document.addEventListener('DOMContentLoaded', function() {
           if (!CONSTANTS.PROTOCOLS.SAFE.includes(parsed.protocol)) return null;
           if (parsed.href.length > CONSTANTS.LIMITS.TAB_URL_MAX_LENGTH) return null;
           if (parsed.username || parsed.password) return null;
-          if (!isValidSessionHostname(parsed.hostname)) return null;
+          const hostname = parsed.hostname;
+          if (validation?.validHost !== hostname) {
+            if (!isValidSessionHostname(hostname)) return null;
+            if (validation) validation.validHost = hostname;
+          }
           return parsed.href;
         } catch (_) {
           return null;
@@ -4705,11 +4725,11 @@ document.addEventListener('DOMContentLoaded', function() {
 
         // This bounded cache lives only for one inspection/import. All
         // non-URL fields are checked even when the exact URL is repeated.
-        let normalizedUrl = urlCache?.get(tab.url);
+        let normalizedUrl = urlCache?.urls.get(tab.url);
         if (!normalizedUrl) {
-          normalizedUrl = normalizeSessionUrl(tab.url);
+          normalizedUrl = normalizeSessionUrl(tab.url, urlCache);
           if (!normalizedUrl) return null;
-          if (urlCache && urlCache.size < 512) urlCache.set(tab.url, normalizedUrl);
+          if (urlCache && urlCache.urls.size < 512) urlCache.urls.set(tab.url, normalizedUrl);
         }
 
         if ((hasOwn(tab, 'title') && typeof tab.title !== 'string') ||
@@ -4758,7 +4778,7 @@ document.addEventListener('DOMContentLoaded', function() {
           !SESSION_URL_CONTROL_CHARACTER_REGEX.test(id);
       };
 
-      const isValidSession = (session, urlCache = new Map()) => {
+      const isValidSession = (session, urlCache = createSessionUrlCache()) => {
         if (!session ||
             typeof session !== 'object' ||
             Array.isArray(session) ||
@@ -4790,7 +4810,7 @@ document.addEventListener('DOMContentLoaded', function() {
 
         const sessions = [];
         const seenSessionIds = new Set();
-        const urlCache = new Map();
+        const urlCache = createSessionUrlCache();
         let hasInvalidData = value.length > CONSTANTS.LIMITS.MAX_IMPORT_SESSIONS;
         let totalTabCount = 0;
         const inspectionCount = Math.min(value.length, CONSTANTS.LIMITS.MAX_IMPORT_SESSIONS);
@@ -5100,6 +5120,31 @@ document.addEventListener('DOMContentLoaded', function() {
         return metadata;
       };
 
+      // Keep the same listener phase and session snapshot. Only expanded
+      // rows need to locate their details and materialize the URL list.
+      const tabsBySessionHeader = new WeakMap();
+      const toggleSessionDetails = (event) => {
+        if (event.target.closest('.beos-icon-button')) return;
+        const header = event.currentTarget;
+        const item = header.closest('.session-item');
+        const details = item.querySelector('.session-details');
+        const willOpen = details.style.display !== 'block';
+        if (willOpen) {
+          const list = item.querySelector('.session-details-list');
+          if (list.dataset.loaded !== 'true') {
+            const fragment = document.createDocumentFragment();
+            for (const tab of tabsBySessionHeader.get(header)) {
+              const tabItem = document.createElement('li');
+              tabItem.textContent = tab.url;
+              fragment.appendChild(tabItem);
+            }
+            list.replaceChildren(fragment);
+            list.dataset.loaded = 'true';
+          }
+        }
+        details.style.display = willOpen ? 'block' : 'none';
+      };
+
       // Prepare the static action subtree once. A detached prototype never
       // contains session data or listeners; every row gets its own fresh clone.
       let sessionRowPrototype;
@@ -5127,36 +5172,21 @@ document.addEventListener('DOMContentLoaded', function() {
         sessionNameEl.title = session.name;
         item.querySelector('.session-meta-date').textContent = dateMeta;
         item.querySelector('.session-meta-count').textContent = countMeta;
-        const sessionActions = item.querySelector('.session-actions');
-        if (session.isPinned) {
-          const pinButton = sessionActions.querySelector('.pin-btn');
-          pinButton.title = '고정 해제';
-          pinButton.textContent = '📍';
-        }
-        if (activeSessionActions.has(String(session.id))) {
-          for (const button of sessionActions.children) button.disabled = true;
-        }
-        const detailsList = item.querySelector('.session-details-list');
-        const populateSessionDetails = () => {
-          if (detailsList.dataset.loaded === 'true') return;
-          const detailsFragment = document.createDocumentFragment();
-          session.tabs.forEach(tab => {
-            const tabItem = document.createElement('li');
-            tabItem.textContent = tab.url;
-            detailsFragment.appendChild(tabItem);
-          });
-          detailsList.replaceChildren(detailsFragment);
-          detailsList.dataset.loaded = 'true';
-        };
-        const sessionHeader = item.querySelector('.session-header');
-        const sessionDetails = item.querySelector('.session-details');
-        sessionHeader.addEventListener('click', (e) => {
-          if (!e.target.closest('.beos-icon-button')) {
-            const willOpen = sessionDetails.style.display !== 'block';
-            if (willOpen) populateSessionDetails();
-            sessionDetails.style.display = willOpen ? 'block' : 'none';
+        const busy = activeSessionActions.has(String(session.id));
+        if (session.isPinned || busy) {
+          const actions = item.querySelector('.session-actions');
+          if (session.isPinned) {
+            const pinButton = actions.querySelector('.pin-btn');
+            pinButton.title = '고정 해제';
+            pinButton.textContent = '📍';
           }
-        });
+          if (busy) {
+            for (const button of actions.children) button.disabled = true;
+          }
+        }
+        const header = item.querySelector('.session-header');
+        tabsBySessionHeader.set(header, session.tabs);
+        header.addEventListener('click', toggleSessionDetails);
         return item;
       };
 
@@ -5168,7 +5198,7 @@ document.addEventListener('DOMContentLoaded', function() {
         return queuedOperation;
       };
 
-      const mutateAndPersistSessions = (mutator, { afterPersist = null } = {}) => enqueueSessionMutation(() =>
+      const mutateAndPersistSessions = (mutator, { afterPersist = null, clearMatchingInput = null } = {}) => enqueueSessionMutation(() =>
         runWithLocalDataStorageLock(async () => {
           await assertSessionRestoreSettled();
           const persistedSessions = parseSessionsForMutation(
@@ -5210,6 +5240,11 @@ document.addEventListener('DOMContentLoaded', function() {
             await storage.set(CONSTANTS.STORAGE_KEYS.SESSIONS, workingSessions);
             persisted = true;
             allSessions = workingSessions;
+            // Apply a successful save/rename and its final filter in one render.
+            // A failed write or a later edit must never clear the user's text.
+            if (clearMatchingInput !== null && sessionInput.value === clearMatchingInput) {
+              sessionInput.value = '';
+            }
             renderSessions();
             if (typeof afterPersist === 'function') await afterPersist(result);
             return result;
@@ -5224,6 +5259,7 @@ document.addEventListener('DOMContentLoaded', function() {
 
       const updateAndSaveSessions = async (updateFunction, {
         errorMessagePrefix,
+        clearMatchingInput = null,
         successDuration = CONSTANTS.UI.TOAST_DURATION
       }) => {
         try {
@@ -5233,7 +5269,7 @@ document.addEventListener('DOMContentLoaded', function() {
               return { skipSave: true, successMessage: null };
             }
             return { successMessage };
-          });
+          }, { clearMatchingInput });
           if (result?.successMessage) showToast(result.successMessage, successDuration);
           return !result?.skipSave;
         } catch (e) {
@@ -5252,41 +5288,34 @@ document.addEventListener('DOMContentLoaded', function() {
           const tabs = await chrome.tabs.query(queryInfo);
           if (tabs.length === 0) return { tabs: [], closingCandidates: [], captureFailed: false };
 
-          const tabEntries = tabs.map(tab => {
-              const navigationState = getSessionTabNavigationState(tab);
-              return {
-                tab,
-                // A pending destination is the tab's current effective URL. If it
-                // is not a supported session URL, never fall back to the stale
-                // committed URL and accidentally treat the tab as safely saved.
-                normalizedUrl: navigationState.hasPendingUrl
-                  ? navigationState.pendingUrl
-                  : navigationState.committedUrl
-              };
-            });
-
-          // Dropping an unsupported member from a group would turn a partial
-          // group into an apparently complete saved group. Abort instead of
-          // creating a session that cannot reproduce the user's layout.
-          const hasUnsupportedGroupedTab = tabEntries.some(({ tab, normalizedUrl }) =>
-            !normalizedUrl && Number.isInteger(tab.groupId) && tab.groupId >= 0
-          );
-          if (hasUnsupportedGroupedTab) {
-            showToast(CONSTANTS.MESSAGES.SESSION_TAB_GROUP_UNSUPPORTED_MEMBER);
-            return { tabs: [], closingCandidates: [], captureFailed: true };
+          // The snapshot consumes only the effective URL. Re-check both URLs
+          // inside the separate restore and removal safeguards as before.
+          const validTabEntries = [];
+          const groupedTabs = [];
+          const groupedWindows = new Set();
+          const validation = { validHost: null };
+          let splitViewTabCount = 0;
+          for (const tab of tabs) {
+            const pending = typeof tab.pendingUrl === 'string' ? tab.pendingUrl.trim() : '';
+            const normalizedUrl = normalizeSessionUrl(pending || tab.url, validation);
+            const grouped = Number.isInteger(tab.groupId) && tab.groupId >= 0;
+            if (!normalizedUrl) {
+              // Never publish a group without one of its members.
+              if (grouped) {
+                showToast(CONSTANTS.MESSAGES.SESSION_TAB_GROUP_UNSUPPORTED_MEMBER);
+                return { tabs: [], closingCandidates: [], captureFailed: true };
+              }
+              continue;
+            }
+            validTabEntries.push({ tab, normalizedUrl });
+            if (getSessionTabSplitViewId(tab) >= 0) splitViewTabCount++;
+            if (grouped) {
+              groupedTabs.push(tab);
+              if (Number.isInteger(tab.windowId)) groupedWindows.add(tab.windowId);
+            }
           }
-
-          const validTabEntries = tabEntries
-            .filter(({ normalizedUrl }) => Boolean(normalizedUrl));
-          const skippedTabCount = tabEntries.length - validTabEntries.length;
-          const groupedTabs = validTabEntries
-            .map(({ tab }) => tab)
-            .filter(tab => Number.isInteger(tab.groupId) && tab.groupId > -1);
-          const groupedWindowIds = [...new Set(
-            groupedTabs
-              .map(tab => tab.windowId)
-              .filter(windowId => Number.isInteger(windowId))
-          )];
+          const skippedTabCount = tabs.length - validTabEntries.length;
+          const groupedWindowIds = [...groupedWindows];
           if (groupedTabs.length > 0 && typeof chrome.tabGroups?.query !== 'function') {
             showToast(CONSTANTS.MESSAGES.SESSION_TAB_GROUP_CAPTURE_FAILED);
             return { tabs: [], closingCandidates: [], captureFailed: true };
@@ -5315,7 +5344,6 @@ document.addEventListener('DOMContentLoaded', function() {
             return { tabs: [], closingCandidates: [], captureFailed: true };
           }
 
-          const splitViewTabCount = validTabEntries.filter(({ tab }) => getSessionTabSplitViewId(tab) >= 0).length;
           const sharedGroupCount = new Set(groupedTabs
             .filter(tab => capturedGroupsByKey.get(`${tab.windowId}:${tab.groupId}`)?.shared === true)
             .map(tab => `${tab.windowId}:${tab.groupId}`)).size;
@@ -5986,7 +6014,7 @@ document.addEventListener('DOMContentLoaded', function() {
           return;
         }
 
-        const saved = await updateAndSaveSessions(
+        await updateAndSaveSessions(
           (sessions) => {
             if (overwriteId) {
               const sessionIndex = sessions.findIndex(s => String(s.id) === String(overwriteId));
@@ -6015,18 +6043,24 @@ document.addEventListener('DOMContentLoaded', function() {
           },
           {
             errorMessagePrefix: CONSTANTS.MESSAGES.SESSION_SAVE_FAILED,
+            clearMatchingInput: overwriteId ? null : inputAtStart,
             successDuration: snapshotNotice ? CONSTANTS.UI.TOAST_DURATION * 2 : CONSTANTS.UI.TOAST_DURATION
           }
         );
+      };
 
-        // Preserve the typed name on a failed write and any text entered while
-        // the asynchronous snapshot/write was pending.
-        if (saved && !overwriteId) {
-          if (sessionInput.value === inputAtStart) {
-            sessionInput.value = '';
-          }
-          renderSessions();
+      // Count earlier successful closes in this window. Inactive tabs are
+      // processed in ascending order. The active tab can come last at any index.
+      const countClosedBefore = (indices, index) => {
+        if (!indices.length || indices[indices.length - 1] < index) return indices.length;
+        let low = 0;
+        let high = indices.length;
+        while (low < high) {
+          const middle = Math.floor((low + high) / 2);
+          if (indices[middle] < index) low = middle + 1;
+          else high = middle;
         }
+        return low;
       };
 
       const handleSaveAndCloseAll = async () => {
@@ -6100,11 +6134,8 @@ document.addEventListener('DOMContentLoaded', function() {
               // Keep the shared storage lock until every verified tab has been
               // handled. A backup restore must not replace this session while
               // the tabs that depend on it are still being closed.
+              clearMatchingInput: inputAtStart,
               afterPersist: async (savedSession) => {
-                if (sessionInput.value === inputAtStart) {
-                  sessionInput.value = '';
-                }
-                renderSessions();
                 const name = savedSession.name;
                 if (originalTabId === null) {
                   showToast(`⚠️ '${name}' 세션을 저장했습니다. 시작할 때의 현재 탭을 확인할 수 없어 모든 탭을 열어 두었습니다.`,
@@ -6201,10 +6232,8 @@ document.addEventListener('DOMContentLoaded', function() {
                       // since the snapshot all make the candidate ineligible. Account
                       // only for index shifts caused by removals completed in this loop.
                       const closedSnapshotIndices = closedSnapshotIndicesByWindow.get(candidate.windowId) || [];
-                      const expectedIndex = candidate.index - closedSnapshotIndices.reduce(
-                        (count, closedIndex) => count + (closedIndex < candidate.index ? 1 : 0),
-                        0
-                      );
+                      const closedBefore = countClosedBefore(closedSnapshotIndices, candidate.index);
+                      const expectedIndex = candidate.index - closedBefore;
                       const liveTab = await chrome.tabs.get(candidate.id);
                       if (!(await isStableSessionClosingCandidateWithGroup(liveTab, candidate, { expectedIndex }))) {
                         changedCount++;
@@ -6222,7 +6251,8 @@ document.addEventListener('DOMContentLoaded', function() {
                           CONSTANTS.MESSAGES.createSnapshotNotice(snapshot), CONSTANTS.UI.TOAST_DURATION * 2);
                         return;
                       }
-                      closedSnapshotIndices.push(candidate.index);
+                      if (closedBefore === closedSnapshotIndices.length) closedSnapshotIndices.push(candidate.index);
+                      else closedSnapshotIndices.splice(closedBefore, 0, candidate.index);
                       closedSnapshotIndicesByWindow.set(candidate.windowId, closedSnapshotIndices);
                       closedCount++;
                     } catch (closeError) {
@@ -6391,7 +6421,7 @@ document.addEventListener('DOMContentLoaded', function() {
           return;
         }
 
-        const renamed = await updateAndSaveSessions(
+        await updateAndSaveSessions(
           (sessions) => {
             const sessionIndex = sessions.findIndex(s => String(s.id) === String(sessionId));
             if (sessionIndex === -1) {
@@ -6409,12 +6439,11 @@ document.addEventListener('DOMContentLoaded', function() {
             sessions[sessionIndex] = { ...sessions[sessionIndex], name: trimmedNewName };
             return CONSTANTS.MESSAGES.createNameChangedMessage(trimmedNewName);
           },
-          { errorMessagePrefix: CONSTANTS.MESSAGES.RENAME_FAILED }
+          {
+            errorMessagePrefix: CONSTANTS.MESSAGES.RENAME_FAILED,
+            clearMatchingInput: inputAtStart.trim() ? inputAtStart : null
+          }
         );
-        if (renamed && sessionInput.value === inputAtStart && inputAtStart.trim()) {
-          sessionInput.value = '';
-          renderSessions();
-        }
       };
 
       const handlePinSession = async (sessionId) => {
@@ -6506,7 +6535,7 @@ document.addEventListener('DOMContentLoaded', function() {
         }
 
         const valid = [];
-        const urlCache = new Map();
+        const urlCache = createSessionUrlCache();
         let totalTabCount = 0;
         for (const session of imported) {
           if (!isRecord(session)) throw new Error('Invalid format');

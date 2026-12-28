@@ -62,6 +62,15 @@ function lunaToolsIsProtectedInputEvent(event, { includeControls = false, includ
   return false;
 }
 
+// Plain ASCII DNS names are already in URL hostname form after case folding.
+// Keep the browser parser for IDNs, numeric endings, ports, paths and all
+// other syntax. The site and drag settings use the same conservative test.
+function lunaToolsPlainDomain(entry) {
+  if (entry.length > 253 || !/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{1,63}$/i.test(entry)) return null;
+  const hostname = entry.toLowerCase();
+  return hostname.includes('xn--') ? null : hostname;
+}
+
 // Site and drag settings live in sync. Avoid delivering large local session
 // changes to every open page. Older engines expose only the global event.
 function lunaToolsOnSyncChange(listener) {
@@ -322,6 +331,8 @@ async function lunaToolsWriteTextToClipboard(text) {
 
     function parseSiteRuleUncached(entry, allowPath) {
       if (!entry) return null;
+      const domain = lunaToolsPlainDomain(entry);
+      if (domain) return { hostname: domain, literalPathQueryHash: '/' };
 
       const hasHttpScheme = /^https?:\/\//i.test(entry);
       // The lock field accepts hostnames. In the block field, a bare word is a keyword.
@@ -365,7 +376,7 @@ async function lunaToolsWriteTextToClipboard(text) {
     }
 
     // Older browsers ignored the value argument of URLSearchParams.has().
-    // Detect support lazily, only when an actual single-value rule is checked.
+    // Detect support lazily when a rule can use a native value lookup.
     let supportsSearchParameterValue;
     function includesSearchParameters(currentParams, expectedParams) {
       // Every rule occurrence (including an empty-value wildcard) needs a
@@ -401,6 +412,21 @@ async function lunaToolsWriteTextToClipboard(text) {
           if (unmatched.length < wildcards) return false;
         }
         return true;
+      }
+
+      // For a few distinct keys on a long URL, native lookups can decide
+      // the result without visiting every unrelated pair in JavaScript.
+      // Repeated keys still require the exact multiplicity check below.
+      if (currentParams.size > 16 && expectedParams.size <= 8) {
+        supportsSearchParameterValue ??= !new URLSearchParams('k=1').has('k', '2');
+        if (supportsSearchParameterValue) {
+          const keys = new Set();
+          for (const [key, value] of expectedParams) {
+            if (value === '' ? !currentParams.has(key) : !currentParams.has(key, value)) return false;
+            keys.add(key);
+          }
+          if (keys.size === expectedParams.size) return true;
+        }
       }
 
       // Group required values once, and count only current keys used by the
@@ -475,6 +501,8 @@ async function lunaToolsWriteTextToClipboard(text) {
       if (structuredRule.port && getEffectiveUrlPort(currentUrl) !== structuredRule.port) {
         return false;
       }
+
+      if (structuredRule.literalPathQueryHash === '/') return true;
 
       // 호스트·스킴·포트를 확인한 뒤 탐색 경로에서 연속된 접두사를 비교합니다.
       // /board-view, ?v=abcdef, #part1처럼 뒤에 글자가 더 있어도 차단합니다.
@@ -1156,7 +1184,8 @@ async function lunaToolsWriteTextToClipboard(text) {
           const fields = [];
           let replaced = false;
           for (const field of parsedUrl.search.slice(1).split('&')) {
-            const rawKey = field.split('=', 1)[0];
+            const separator = field.indexOf('=');
+            const rawKey = separator === -1 ? field : field.slice(0, separator);
             const key = rawKey.includes('%') ? new URLSearchParams('?' + rawKey).keys().next().value : rawKey;
             if (key !== queryKey) {
               fields.push(field);
@@ -1198,7 +1227,6 @@ async function lunaToolsWriteTextToClipboard(text) {
       // Navigation links are read live only on a qualified arrow-key action.
       // Both keydown and the delayed commit re-evaluate the DOM, so no observer
       // or periodic reactivation is needed on ordinary pages.
-      constructor() { this.cachedLinks = null; }
       static FOCUSABLE_TAGS = new Set(['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON']);
       static MEDIA_TAGS = new Set(['VIDEO', 'AUDIO', 'CANVAS', 'IFRAME', 'EMBED', 'OBJECT']);
       static ARROW_KEY_ROLES = new Set([
@@ -1223,15 +1251,11 @@ async function lunaToolsWriteTextToClipboard(text) {
 
         return Boolean(element.matches?.('.CodeMirror, .monaco-editor, .ace_editor'));
       }
-      invalidateCache() {
-        this.cachedLinks = null;
-      }
-      findNavigationLinks() {
-        if (this.cachedLinks) return this.cachedLinks;
+      findNavigationLink(direction) {
+        // Only the requested direction can be used. Stop on its first safe,
+        // visible match and repeat the live lookup at the delayed commit.
+        const desiredRel = direction > 0 ? /(?:^|\s)next(?:\s|$)/i : /(?:^|\s)prev(?:\s|$)/i;
         const links = document.querySelectorAll('a[rel][href], link[rel][href]');
-        let nextUrl = null;
-        let prevUrl = null;
-
         const isUsableRelElement = (element) => {
           if (element.tagName === 'LINK') return true;
           if (element.hidden || !element.getClientRects?.().length) return false;
@@ -1240,10 +1264,7 @@ async function lunaToolsWriteTextToClipboard(text) {
         };
 
         for (const link of links) {
-          const relTokens = String(link.rel || link.getAttribute('rel') || '').toLowerCase().split(/\s+/);
-          const needsNext = !nextUrl && relTokens.includes('next');
-          const needsPrev = !prevUrl && relTokens.includes('prev');
-          if (!needsNext && !needsPrev) continue;
+          if (!desiredRel.test(link.rel || link.getAttribute('rel') || '')) continue;
           // Resolve relative pagination links exactly as the document does,
           // including <base href> and an element-specific base URI.
           const safeHref = KB_NAV_Utils.normalizeNavigationUrl(
@@ -1252,16 +1273,9 @@ async function lunaToolsWriteTextToClipboard(text) {
           );
           if (!safeHref || safeHref === window.location.href || !isUsableRelElement(link)) continue;
 
-          if (needsNext) nextUrl = safeHref;
-          if (needsPrev) prevUrl = safeHref;
-          if (nextUrl && prevUrl) break;
+          return safeHref;
         }
-
-        this.cachedLinks = { nextUrl, prevUrl };
-        return this.cachedLinks;
-      }
-      destroy() {
-        this.cachedLinks = null;
+        return null;
       }
     }
 
@@ -1284,7 +1298,6 @@ async function lunaToolsWriteTextToClipboard(text) {
         this._clearNavigationResetTimer();
         this.isNavigating = false;
         this.urlPageFinder.clearCache();
-        this.domLinkFinder.invalidateCache();
       }
       handleArrow(event) {
         // A newer key always supersedes any pending navigation.
@@ -1296,7 +1309,6 @@ async function lunaToolsWriteTextToClipboard(text) {
         if (this.urlPageFinder.shouldIgnoreUrl(currentUrl)) return;
 
         // SPA가 class/style만 바꿔 링크를 교체해도 현재 DOM 기준으로 찾는다.
-        this.domLinkFinder.invalidateCache();
         const targetUrl = this._determineTargetUrl(currentUrl, direction);
         const safeTargetUrl = KB_NAV_Utils.normalizeNavigationUrl(targetUrl);
         if (!safeTargetUrl || safeTargetUrl === currentUrl) return;
@@ -1321,8 +1333,7 @@ async function lunaToolsWriteTextToClipboard(text) {
           return;
         }
         // The SPA can replace or hide rel=next/prev between keydown and
-        // this debounced callback, before observer invalidation fires.
-        this.domLinkFinder.invalidateCache();
+        // this debounced callback. Re-read the current link.
         const targetUrl = this._determineTargetUrl(currentUrl, direction);
         const safeTargetUrl = KB_NAV_Utils.normalizeNavigationUrl(targetUrl);
         if (safeTargetUrl && safeTargetUrl !== currentUrl) {
@@ -1346,10 +1357,7 @@ async function lunaToolsWriteTextToClipboard(text) {
           const targetUrl = this.urlPageFinder.generateNewUrl(currentUrl, urlPatternInfo, direction);
           if (targetUrl !== currentUrl) return targetUrl;
         }
-        const domLinks = this.domLinkFinder.findNavigationLinks();
-        if (direction > 0 && domLinks.nextUrl) return domLinks.nextUrl;
-        if (direction < 0 && domLinks.prevUrl) return domLinks.prevUrl;
-        return null;
+        return this.domLinkFinder.findNavigationLink(direction);
       }
       _clearNavigationResetTimer() {
         if (this.navigationResetTimer !== null) {
@@ -1368,7 +1376,6 @@ async function lunaToolsWriteTextToClipboard(text) {
         this._clearNavigationResetTimer();
         this._debouncedProcessKey.cancel();
         if (this.urlPageFinder) this.urlPageFinder.destroy();
-        if (this.domLinkFinder) this.domLinkFinder.destroy();
       }
     }
     return new KeyboardPageNavigator();
@@ -1386,7 +1393,8 @@ async function lunaToolsWriteTextToClipboard(text) {
         if (!event.isTrusted) return;
         // Shift+Arrow selects text. Cancel earlier navigation on modified
         // or protected input without building page finders for those keys.
-        if ((event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') ||
+        const key = event.key;
+        if ((key !== 'ArrowLeft' && key !== 'ArrowRight') ||
             event.altKey || event.ctrlKey || event.metaKey || event.shiftKey ||
             event.defaultPrevented || event.isComposing ||
             lunaToolsIsProtectedInputEvent(event, { includeControls: true })) {

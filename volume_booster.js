@@ -59,12 +59,14 @@
                 collect(root);
                 sliceElements++;
             }
-            let walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, {
+            // collect(root) above already queued a leaf host's shadow tree.
+            // Text-only and empty roots need no native TreeWalker or filter.
+            let walker = root.firstElementChild === null ? null : document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, {
                 acceptNode: element => visited.has(element) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT
             });
             let restarted = false;
             let element;
-            while ((element = walker.nextNode())) {
+            while (walker && (element = walker.nextNode())) {
                 if (isCancelled()) return false;
                 // A yielded scan can outlive removal of its subtree. Do not
                 // rediscover detached ShadowRoots after the removal observer
@@ -370,7 +372,9 @@
         handleAddedNodes() {
             if (!this.#hasSetupMedia || !this.#audioContext ||
                 (!this.#pendingDetachedMediaRefs.size && !this.#disconnectedMediaRefs.size)) return;
-            this.#pruneDeadMediaRefs();
+            // Additions only reconcile detached routes. Removals and full
+            // scans already prune the complete set of routed media.
+            this.#pruneDeadDetachedMediaRefs();
             if (!this.#pendingDetachedMediaRefs.size && !this.#disconnectedMediaRefs.size) return;
 
             // Reinsertions only need attention for media already tracked by this
@@ -545,8 +549,9 @@
                     this.#trackedMediaRefs.delete(mediaRef);
                     continue;
                 }
+                if (media.isConnected) continue;
                 const audioComponents = this.#sourceNodeMap.get(media);
-                if (audioComponents && !media.isConnected && audioComponents.connected) {
+                if (audioComponents?.connected) {
                     if (!media.paused && !media.ended) {
                         this.#scheduleDetachedCleanup(media, audioComponents);
                     } else {
