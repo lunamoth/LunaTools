@@ -38,8 +38,9 @@
 
     // 하나의 MutationObserver 배치에 부모와 자손이 함께 들어와도 각 하위
     // 트리는 한 번만 방문합니다. 이미 방문한 요소는 자손까지 건너뜁니다.
-    async function visitElementsOnce(rootNodes, visit, isCancelled = () => false) {
-        const roots = Array.from(rootNodes || []);
+    // Both callers transfer a private array (a document root or the drained
+    // pending set). Reuse it as the traversal queue, including shadow roots.
+    async function visitElementsOnce(roots, visit, isCancelled = () => false) {
         const visited = new WeakSet();
         let sliceStartedAt = performance.now();
         let sliceElements = 0;
@@ -51,6 +52,7 @@
         for (let index = 0; index < roots.length; index += 1) {
             if (isCancelled()) return false;
             const root = roots[index];
+            roots[index] = null;
             if (!root?.isConnected || visited.has(root)) continue;
             const nodeType = root.nodeType;
             if (nodeType !== Node.DOCUMENT_NODE && nodeType !== Node.DOCUMENT_FRAGMENT_NODE && nodeType !== Node.ELEMENT_NODE) continue;
@@ -262,6 +264,10 @@
             return this.#hasSetupMedia;
         }
 
+        hasDetachedMedia() {
+            return this.#pendingDetachedMediaRefs.size > 0 || this.#disconnectedMediaRefs.size > 0;
+        }
+
         setUserInteracted() {
             this.#userHasInteracted = true;
         }
@@ -370,8 +376,7 @@
         }
 
         handleAddedNodes() {
-            if (!this.#hasSetupMedia || !this.#audioContext ||
-                (!this.#pendingDetachedMediaRefs.size && !this.#disconnectedMediaRefs.size)) return;
+            if (!this.#hasSetupMedia || !this.#audioContext || !this.hasDetachedMedia()) return;
             // Additions only reconcile detached routes. Removals and full
             // scans already prune the complete set of routed media.
             this.#pruneDeadDetachedMediaRefs();
@@ -986,6 +991,18 @@
             if (this.#domObserver) return;
 
             this.#domObserver = new MutationObserver((mutationsList) => {
+                // With the booster fully off and no detached route to restore,
+                // additions and src changes require no node or selector checks.
+                // Removals still inspect the final connectivity of routed media.
+                if (!this.#requestedActivation && !this.#isActivated && !this.#audioProcessor.hasDetachedMedia()) {
+                    for (const mutation of mutationsList) {
+                        if (mutation.type !== 'childList' || !mutation.removedNodes.length) continue;
+                        this.#audioProcessor.cleanupRemovedNodes();
+                        this.#pruneDetachedMutationRoots();
+                        break;
+                    }
+                    return;
+                }
                 let hasRemovedNodes = false;
                 let hasAddedNodes = false;
                 let hasScanCandidate = false;

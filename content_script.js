@@ -332,7 +332,7 @@ async function lunaToolsWriteTextToClipboard(text) {
     function parseSiteRuleUncached(entry, allowPath) {
       if (!entry) return null;
       const domain = lunaToolsPlainDomain(entry);
-      if (domain) return { hostname: domain, literalPathQueryHash: '/' };
+      if (domain) return allowPath ? { hostname: domain, literalPathQueryHash: '/' } : { hostname: domain };
 
       const hasHttpScheme = /^https?:\/\//i.test(entry);
       // The lock field accepts hostnames. In the block field, a bare word is a keyword.
@@ -343,18 +343,22 @@ async function lunaToolsWriteTextToClipboard(text) {
         const hostname = normalizeHostname(parsed.hostname);
         if (!hostname) return null;
 
-        const pathname = allowPath && parsed.pathname && parsed.pathname !== '/'
+        // Locks compare only hostname and explicit port. Do not build or
+        // retain block-specific path and query strings in each tab's lock cache.
+        const port = getExplicitRulePort(entry, hasHttpScheme);
+        if (!allowPath) return { hostname, port };
+        const pathname = parsed.pathname && parsed.pathname !== '/'
           ? parsed.pathname.replace(/\/+$/, '')
           : '';
 
         return {
           hostname,
           protocol: hasHttpScheme ? parsed.protocol : '',
-          port: getExplicitRulePort(entry, hasHttpScheme),
+          port,
           literalPathQueryHash: parsed.pathname + parsed.search + parsed.hash,
           pathname,
-          search: allowPath ? parsed.search : '',
-          hash: allowPath && parsed.hash ? parsed.hash.replace(/\/+$/, '') : ''
+          search: parsed.search,
+          hash: parsed.hash ? parsed.hash.replace(/\/+$/, '') : ''
         };
       } catch (_) {
         return null;
@@ -2160,6 +2164,7 @@ async function lunaToolsWriteTextToClipboard(text) {
         popupDragCleanup: null,
         lastSelectionRect: null,
         closePopupTimeout: null,
+        popupFrame: null,
         conversionGeneration: 0,
         popupDisplayGeneration: 0,
     };
@@ -4751,6 +4756,11 @@ async function lunaToolsWriteTextToClipboard(text) {
     `;
 
     const PopupUI = {
+        cancelPendingFrame: function() {
+            if (AppState.popupFrame === null) return;
+            cancelAnimationFrame(AppState.popupFrame);
+            AppState.popupFrame = null;
+        },
         create: function() {
             if (document.getElementById(UI_STRINGS.POPUP_LAYER_ID)) return;
             if (!document.body) return;
@@ -4813,6 +4823,7 @@ async function lunaToolsWriteTextToClipboard(text) {
                 if (AppState.popupDragCleanup === cleanupDrag) AppState.popupDragCleanup = null;
                 if (AppState.currentPopupElement === popup) {
                     window.removeEventListener('scroll', onPopupScroll, true);
+                    PopupUI.cancelPendingFrame();
                     clearTimeout(AppState.closePopupTimeout);
                     AppState.closePopupTimeout = null;
                     AppState.popupDisplayGeneration += 1;
@@ -4905,8 +4916,14 @@ async function lunaToolsWriteTextToClipboard(text) {
         close: function() {
             // 닫기 이후 완료되는 느린 환율 요청이 팝업을 다시 열지 못하게 무효화합니다.
             AppState.conversionGeneration += 1;
-            AppState.popupDisplayGeneration += 1;
+            const closingGeneration = ++AppState.popupDisplayGeneration;
+            PopupUI.cancelPendingFrame();
             if (AppState.currentPopupElement) {
+                // A later tab switch can close an already cleared popup.
+                // Still invalidate any in-flight conversion above.
+                if (AppState.currentPopupElement.style.display === 'none' &&
+                    AppState.currentPopupElement.inert && !AppState.popupContentContainer?.firstChild &&
+                    AppState.closePopupTimeout === null) return;
                 window.removeEventListener('scroll', onPopupScroll, true);
                 AppState.popupDragCleanup?.();
                 // 닫기 애니메이션 중에도 아래 페이지의 클릭/휠/포커스를 즉시 허용합니다.
@@ -4915,8 +4932,15 @@ async function lunaToolsWriteTextToClipboard(text) {
                 AppState.currentPopupElement.classList.remove(UI_STRINGS.POPUP_VISIBLE_CLASS);
                 clearTimeout(AppState.closePopupTimeout);
                 AppState.closePopupTimeout = setTimeout(() => {
+                    if (closingGeneration !== AppState.popupDisplayGeneration) return;
+                    AppState.closePopupTimeout = null;
                     if (AppState.currentPopupElement && !AppState.currentPopupElement.classList.contains(UI_STRINGS.POPUP_VISIBLE_CLASS)) {
                         AppState.currentPopupElement.style.setProperty('display', 'none', 'important');
+                        // Preserve the transition and reusable shell. Each display
+                        // builds new rows, so hidden copy handlers and results
+                        // no longer need to hold the previous selection.
+                        const content = AppState.popupContentContainer;
+                        if (content?.firstChild && AppState.currentPopupElement.contains(content)) content.replaceChildren();
                     }
                 }, 250);
             }
@@ -4967,7 +4991,9 @@ async function lunaToolsWriteTextToClipboard(text) {
             if (!AppState.currentPopupElement) PopupUI.create();
             if (!AppState.currentPopupElement || !AppState.popupContentContainer) return;
             const popupDisplayGeneration = ++AppState.popupDisplayGeneration;
+            PopupUI.cancelPendingFrame();
             clearTimeout(AppState.closePopupTimeout);
+            AppState.closePopupTimeout = null;
             const fragment = document.createDocumentFragment();
             messagesArray.forEach((msgData) => {
                 const itemDiv = document.createElement('div'); itemDiv.className = 'smart-converter-item';
@@ -5009,7 +5035,8 @@ async function lunaToolsWriteTextToClipboard(text) {
             AppState.currentPopupElement.inert = false;
             AppState.currentPopupElement.style.setProperty('pointer-events', 'auto', 'important');
             AppState.currentPopupElement.style.setProperty('display', 'block', 'important'); AppState.currentPopupElement.style.visibility = 'hidden';
-            requestAnimationFrame(() => {
+            AppState.popupFrame = requestAnimationFrame(() => {
+                AppState.popupFrame = null;
                 if (popupDisplayGeneration !== AppState.popupDisplayGeneration ||
                     document.visibilityState === 'hidden' ||
                     !AppState.currentPopupElement?.isConnected ||

@@ -871,6 +871,10 @@
                 this.#actionIndicator = null;
                 this.#modifier = null;
                 this.#highlightedLinks = new Set();
+                // The fulfilled preview promise also points at this array. Final
+                // selection rescans the live document, so release the anchors now,
+                // even if a delayed open will remain pending for several minutes.
+                if (activeLinkScanTask) activeLinkScanTask.links.length = 0;
                 this.#allLinksOnPage = [];
                 this.#animationFrameId = null;
                 this.#lastMouseEvent = null;

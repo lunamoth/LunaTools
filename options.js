@@ -123,9 +123,19 @@ document.addEventListener('DOMContentLoaded', () => {
     const downloadAndWaitForCompletion = (options) => new Promise((resolve, reject) => {
         let downloadId = null;
         let settled = false;
-        const terminalStates = new Map();
-        const interruptionReasons = new Map();
-        const erasedDownloadIds = new Set();
+        // The API may deliver changes before it returns our download ID.
+        // Buffer only those early events, then retain one reason for our ID.
+        let earlyEvents = null;
+        let interruptionReason = '';
+        const earlyEvent = id => {
+            earlyEvents ??= new Map();
+            let entry = earlyEvents.get(id);
+            if (!entry) {
+                entry = { reason: '', terminal: null, erased: false };
+                earlyEvents.set(id, entry);
+            }
+            return entry;
+        };
 
         const cleanup = () => {
             try {
@@ -136,9 +146,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 chrome.downloads.onErased.removeListener(handleDownloadErased);
             } catch (_) {
             }
-            terminalStates.clear();
-            interruptionReasons.clear();
-            erasedDownloadIds.clear();
+            earlyEvents = null;
+            interruptionReason = '';
         };
 
         const settle = (handler, value) => {
@@ -157,31 +166,27 @@ document.addEventListener('DOMContentLoaded', () => {
         };
 
         function handleDownloadChanged(delta) {
-            if (!Number.isInteger(delta?.id)) return;
-
-            if (delta.error?.current) {
-                interruptionReasons.set(delta.id, String(delta.error.current));
-            }
-
+            if (settled || !Number.isInteger(delta?.id) ||
+                (downloadId !== null && delta.id !== downloadId)) return;
             const state = delta.state?.current;
-            if (state !== 'complete' && state !== 'interrupted') return;
-
-            const terminalState = {
-                state,
-                reason: interruptionReasons.get(delta.id) || String(delta.error?.current || '')
-            };
+            const terminal = state === 'complete' || state === 'interrupted';
+            const reason = delta.error?.current;
+            if (!reason && !terminal) return;
             if (downloadId === null) {
-                terminalStates.set(delta.id, terminalState);
-            } else if (delta.id === downloadId) {
-                handleTerminalState(terminalState);
+                const entry = earlyEvent(delta.id);
+                if (reason) entry.reason = String(reason);
+                if (terminal) entry.terminal = { state, reason: entry.reason };
+                return;
             }
+            if (reason) interruptionReason = String(reason);
+            if (terminal) handleTerminalState({ state, reason: interruptionReason });
         }
 
         function handleDownloadErased(erasedDownloadId) {
-            if (!Number.isInteger(erasedDownloadId)) return;
+            if (settled || !Number.isInteger(erasedDownloadId)) return;
 
             if (downloadId === null) {
-                erasedDownloadIds.add(erasedDownloadId);
+                earlyEvent(erasedDownloadId).erased = true;
             } else if (erasedDownloadId === downloadId) {
                 settle(reject, createDownloadErasedError());
             }
@@ -198,12 +203,14 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
 
                 downloadId = createdDownloadId;
-                const earlyTerminalState = terminalStates.get(downloadId);
-                if (earlyTerminalState) {
-                    handleTerminalState(earlyTerminalState);
+                const early = earlyEvents?.get(downloadId);
+                earlyEvents = null;
+                interruptionReason = early?.reason || '';
+                if (early?.terminal) {
+                    handleTerminalState(early.terminal);
                     return;
                 }
-                if (erasedDownloadIds.has(downloadId)) {
+                if (early?.erased) {
                     settle(reject, createDownloadErasedError());
                     return;
                 }
@@ -219,7 +226,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         if (item?.state === 'complete' || item?.state === 'interrupted') {
                             handleTerminalState({
                                 state: item.state,
-                                reason: String(item.error || interruptionReasons.get(downloadId) || '')
+                                reason: String(item.error || interruptionReason || '')
                             });
                         }
                     });
@@ -476,18 +483,24 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const validateSessionMetadata = (tabs, contextMessage) => {
         let groupMetadataByKey;
-        const windowPrivacyByKey = new Map();
+        // Single-window sessions need no per-window hash table.
+        let firstWindow, firstPrivacy, otherWindows;
 
         for (const tab of tabs) {
             const windowKey = tab.windowId === undefined || tab.windowId === null
                 ? 'single-window'
                 : String(tab.windowId);
             const incognito = tab.incognito === true;
-            const previousPrivacy = windowPrivacyByKey.get(windowKey);
+            if (firstWindow === undefined) {
+                firstWindow = windowKey;
+                firstPrivacy = incognito;
+            }
+            const previousPrivacy = windowKey === firstWindow
+                ? firstPrivacy : otherWindows?.get(windowKey);
             if (previousPrivacy !== undefined && previousPrivacy !== incognito) {
                 throw new Error(`${contextMessage}의 같은 창에 서로 다른 시크릿 모드 정보가 들어 있습니다.`);
             }
-            if (previousPrivacy === undefined) windowPrivacyByKey.set(windowKey, incognito);
+            if (previousPrivacy === undefined) (otherWindows ??= new Map()).set(windowKey, incognito);
 
             if (!Number.isSafeInteger(tab.groupId) || tab.groupId < 0) continue;
 
@@ -503,7 +516,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 throw new Error(`${contextMessage}의 같은 탭 그룹에 서로 다른 그룹 정보가 들어 있습니다.`);
             }
         }
-        return windowPrivacyByKey.size;
+        return firstWindow === undefined ? 0 : 1 + (otherWindows?.size ?? 0);
     };
 
     const normalizeSessions = (value) => {
@@ -888,12 +901,14 @@ document.addEventListener('DOMContentLoaded', () => {
                 const current = Object.fromEntries(SYNC_KEYS.map(key => [key, normalizeStringArray(stored[key])]));
                 const changes = {};
                 for (const key of SYNC_KEYS) {
-                    const baseline = JSON.stringify(baselineAtSave[key]);
-                    if (JSON.stringify(formValues[key]) === baseline) continue;
+                    // These are dense, normalized arrays of strings. Compare
+                    // in order without serializing every list on each save.
+                    const baseline = baselineAtSave[key];
+                    if (sameStorageValue(formValues[key], baseline)) continue;
                     const requested = requestedValues[key];
-                    const latest = JSON.stringify(current[key]);
-                    if (latest === JSON.stringify(requested)) continue;
-                    if (latest !== baseline) {
+                    const latest = current[key];
+                    if (sameStorageValue(latest, requested)) continue;
+                    if (!sameStorageValue(latest, baseline)) {
                         throw new Error('편집한 사이트 목록이 동기화 중에 변경되었습니다. 입력 내용을 복사한 뒤 설정을 다시 열어 비교해주세요.');
                     }
                     changes[key] = requested;

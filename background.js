@@ -889,6 +889,7 @@ class TabManager {
     this.pendingDuplicateRemovals = new Map();
     this.tabCreationOrder = new Map();
     this.pendingDuplicateNavigation = new Map();
+    this.pendingCacheReads = null;
     this.nextTabCreationOrder = 1;
 
     this.handleTabRemoved = this.handleTabRemoved.bind(this);
@@ -985,19 +986,23 @@ class TabManager {
 
     // Keep a window index alongside the URL index; window-close events must
     // not scan every other open tab again for every removed tab.
-    if (previousCacheEntry && previousCacheEntry.windowId !== windowId) {
-      this._removeTabIdFromWindowLookup(tabId, previousCacheEntry.windowId);
+    let entry = previousCacheEntry;
+    if (entry && entry.windowId === windowId) {
+      // A navigation in the same window changes only the URL index. The
+      // old reverse key was removed above, before updating the shared record.
+      entry.url = parsedUrl;
+    } else {
+      if (entry) this._removeTabIdFromWindowLookup(tabId, entry.windowId);
+      let windowIds = this.windowTabIds.get(windowId);
+      if (!windowIds) {
+        windowIds = new Set();
+        this.windowTabIds.set(windowId, windowIds);
+      }
+      windowIds.add(tabId);
+      entry = { tabId, url: parsedUrl, windowId };
+      this.urlCache.set(tabId, entry);
     }
-    let windowIds = this.windowTabIds.get(windowId);
-    if (!windowIds) {
-      windowIds = new Set();
-      this.windowTabIds.set(windowId, windowIds);
-    }
-    windowIds.add(tabId);
-    // Share a single record between indexes for the common one-tab URL.
     // Only URLs with multiple tabs need a separate ordered Map.
-    const entry = { tabId, url: parsedUrl, windowId };
-    this.urlCache.set(tabId, entry);
     const urlKey = parsedUrl.href;
     const bucket = this.reverseUrlLookup.get(urlKey);
     if (bucket instanceof Map) {
@@ -1065,7 +1070,16 @@ class TabManager {
     }
   }
 
+  _excludeClosedTabFromReads(tabId) {
+    // A query started before onRemoved/onReplaced can still report the old
+    // tab. Keep IDs only until the affected reads settle, never for the session.
+    if (!this.pendingCacheReads) return;
+    for (const read of this.pendingCacheReads) (read.closed ??= new Set()).add(tabId);
+  }
+
   async initializeCache() {
+    const read = { closed: null };
+    (this.pendingCacheReads ??= new Set()).add(read);
     try {
       const allTabs = await chrome.tabs.query({ windowType: 'normal' });
       // Only IDs recorded before this snapshot can need pruning. Avoid a
@@ -1088,7 +1102,7 @@ class TabManager {
       this.windowTabIds.clear();
       this.reverseUrlLookup.clear();
       allTabs.forEach(tab => {
-        if (!this._isValidTabForProcessing(tab)) return;
+        if (!this._isValidTabForProcessing(tab) || read.closed?.has(tab.id)) return;
         const urlString = this._getTabUrlString(tab);
         const previous = previousUrls?.get(tab.id)?.url;
         const parsedUrl = previous && previous.href === urlString ? previous : this._tryParseUrl(urlString);
@@ -1103,6 +1117,9 @@ class TabManager {
     } catch (error) {
       console.warn('LunaTools: 탭 캐시 초기화 실패', error);
       return false;
+    } finally {
+      this.pendingCacheReads.delete(read);
+      if (!this.pendingCacheReads.size) this.pendingCacheReads = null;
     }
   }
 
@@ -1512,6 +1529,16 @@ class TabManager {
     });
   }
 
+  _windowDuplicateOperations(windowId) {
+    const operations = [];
+    if (!this.duplicateOperationQueues.size) return operations;
+    const prefix = `${windowId}\u0000`;
+    for (const [key, operation] of this.duplicateOperationQueues) {
+      if (key.startsWith(prefix)) operations.push(operation);
+    }
+    return operations;
+  }
+
   async reconcileTabReferences(rawReferences) {
     if (!Array.isArray(rawReferences) || rawReferences.length === 0 ||
         rawReferences.length > MAX_RECONCILE_TAB_REFERENCES) {
@@ -1556,12 +1583,12 @@ class TabManager {
         const pending = this._hasPendingTabNavigation(tab);
         byId.set(tab.id, { tab, url, pending });
         if (!url || pending) continue;
-        let bucket = committedByUrl.get(url.href);
-        if (!bucket) {
-          bucket = [];
-          committedByUrl.set(url.href, bucket);
-        }
-        bucket.push(tab);
+        // A unique URL needs only the existing Tab reference. Allocate a
+        // candidate list only when we actually encounter another tab.
+        const bucket = committedByUrl.get(url.href);
+        if (!bucket) committedByUrl.set(url.href, tab);
+        else if (Array.isArray(bucket)) bucket.push(tab);
+        else committedByUrl.set(url.href, [bucket, tab]);
       }
       const snapshot = { byId, committedByUrl };
       snapshots.set(windowId, snapshot);
@@ -1570,9 +1597,7 @@ class TabManager {
     for (const [windowId, referencedTabs] of referencesByWindow) {
       // Await the common cleaner, including a navigation event already in
       // flight. No restoration exemption or protection state is involved.
-      await Promise.all([...this.duplicateOperationQueues.entries()]
-        .filter(([key]) => key.startsWith(`${windowId}\u0000`))
-        .map(([, operation]) => operation));
+      await Promise.all(this._windowDuplicateOperations(windowId));
       const tabs = await chrome.tabs.query({ windowId });
       const tabsByUrl = new Map();
       for (const tab of tabs) {
@@ -1631,9 +1656,9 @@ class TabManager {
 
         // A pending navigation may still redirect to a different URL.
         if (pendingNavigation) break;
-        const duplicates = snapshot.committedByUrl.get(liveUrl.href) || [];
-        if (duplicates.length === 1) break;
-        if (attempt > 0 || duplicates.length === 0) {
+        const duplicates = snapshot.committedByUrl.get(liveUrl.href);
+        if (duplicates && !Array.isArray(duplicates)) break;
+        if (attempt > 0 || !duplicates) {
           throw new Error('같은 창의 중복 탭 정리가 완료되지 않았습니다.');
         }
 
@@ -1867,7 +1892,7 @@ class TabManager {
     const windowChanged = oldCachedInfo && oldCachedInfo.windowId !== tab.windowId;
 
     if (urlChanged || windowChanged) {
-      if (oldCachedInfo) this._removeUrlFromCache(tab.id, oldCachedInfo.url);
+      if (windowChanged) this._removeUrlFromCache(tab.id, oldCachedInfo.url);
       this._addUrlToCache(tab.id, newParsedUrl, tab.windowId);
     }
 
@@ -1895,6 +1920,7 @@ class TabManager {
   }
 
   handleTabRemoved(tabId, removeInfo) {
+    this._excludeClosedTabFromReads(tabId);
     if (removeInfo?.isWindowClosing) {
       this._removeWindowTabsFromCache(removeInfo.windowId);
     } else {
@@ -2005,11 +2031,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       sender?.id === chrome.runtime.id && Number.isInteger(message.windowId) && message.windowId >= 0) {
     // A tab may disappear before its confirmed removal notification arrives.
     // Its close may still be tracked even after the window's queue has finished.
-    const prefix = `${message.windowId}\u0000`;
     const pendingClose = tabManager.pendingDuplicateRemovals.get(message.tabId);
-    const operations = pendingClose ? [pendingClose] : [...tabManager.duplicateOperationQueues.entries()]
-      .filter(([key]) => key.startsWith(prefix))
-      .map(([, operation]) => operation);
+    const operations = pendingClose ? [pendingClose] : tabManager._windowDuplicateOperations(message.windowId);
     let timeoutId;
     Promise.race([
       Promise.allSettled(operations),
@@ -2220,6 +2243,7 @@ async function processTabUpdate(tabId, changeInfo) {
 if (chrome.tabs.onReplaced) {
   chrome.tabs.onReplaced.addListener(async (addedTabId, removedTabId) => {
     pendingTabUpdateTokens.delete(removedTabId);
+    tabManager._excludeClosedTabFromReads(removedTabId);
     tabManager._transferTabCreationOrder(removedTabId, addedTabId);
     await ensureTabCacheInitialized();
 

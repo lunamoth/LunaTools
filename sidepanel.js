@@ -100,9 +100,19 @@ document.addEventListener('DOMContentLoaded', function() {
     const downloadAndWaitForCompletion = (options) => new Promise((resolve, reject) => {
         let downloadId = null;
         let settled = false;
-        const terminalStates = new Map();
-        const interruptionReasons = new Map();
-        const erasedDownloadIds = new Set();
+        // The API may deliver changes before it returns our download ID.
+        // Buffer only those early events, then retain one reason for our ID.
+        let earlyEvents = null;
+        let interruptionReason = '';
+        const earlyEvent = id => {
+            earlyEvents ??= new Map();
+            let entry = earlyEvents.get(id);
+            if (!entry) {
+                entry = { reason: '', terminal: null, erased: false };
+                earlyEvents.set(id, entry);
+            }
+            return entry;
+        };
 
         const cleanup = () => {
             try {
@@ -113,9 +123,8 @@ document.addEventListener('DOMContentLoaded', function() {
                 chrome.downloads.onErased.removeListener(handleDownloadErased);
             } catch (_) {
             }
-            terminalStates.clear();
-            interruptionReasons.clear();
-            erasedDownloadIds.clear();
+            earlyEvents = null;
+            interruptionReason = '';
         };
 
         const settle = (handler, value) => {
@@ -134,31 +143,27 @@ document.addEventListener('DOMContentLoaded', function() {
         };
 
         function handleDownloadChanged(delta) {
-            if (!Number.isInteger(delta?.id)) return;
-
-            if (delta.error?.current) {
-                interruptionReasons.set(delta.id, String(delta.error.current));
-            }
-
+            if (settled || !Number.isInteger(delta?.id) ||
+                (downloadId !== null && delta.id !== downloadId)) return;
             const state = delta.state?.current;
-            if (state !== 'complete' && state !== 'interrupted') return;
-
-            const terminalState = {
-                state,
-                reason: interruptionReasons.get(delta.id) || String(delta.error?.current || '')
-            };
+            const terminal = state === 'complete' || state === 'interrupted';
+            const reason = delta.error?.current;
+            if (!reason && !terminal) return;
             if (downloadId === null) {
-                terminalStates.set(delta.id, terminalState);
-            } else if (delta.id === downloadId) {
-                handleTerminalState(terminalState);
+                const entry = earlyEvent(delta.id);
+                if (reason) entry.reason = String(reason);
+                if (terminal) entry.terminal = { state, reason: entry.reason };
+                return;
             }
+            if (reason) interruptionReason = String(reason);
+            if (terminal) handleTerminalState({ state, reason: interruptionReason });
         }
 
         function handleDownloadErased(erasedDownloadId) {
-            if (!Number.isInteger(erasedDownloadId)) return;
+            if (settled || !Number.isInteger(erasedDownloadId)) return;
 
             if (downloadId === null) {
-                erasedDownloadIds.add(erasedDownloadId);
+                earlyEvent(erasedDownloadId).erased = true;
             } else if (erasedDownloadId === downloadId) {
                 settle(reject, createDownloadErasedError());
             }
@@ -175,12 +180,14 @@ document.addEventListener('DOMContentLoaded', function() {
                 }
 
                 downloadId = createdDownloadId;
-                const earlyTerminalState = terminalStates.get(downloadId);
-                if (earlyTerminalState) {
-                    handleTerminalState(earlyTerminalState);
+                const early = earlyEvents?.get(downloadId);
+                earlyEvents = null;
+                interruptionReason = early?.reason || '';
+                if (early?.terminal) {
+                    handleTerminalState(early.terminal);
                     return;
                 }
-                if (erasedDownloadIds.has(downloadId)) {
+                if (early?.erased) {
                     settle(reject, createDownloadErasedError());
                     return;
                 }
@@ -196,7 +203,7 @@ document.addEventListener('DOMContentLoaded', function() {
                         if (item?.state === 'complete' || item?.state === 'interrupted') {
                             handleTerminalState({
                                 state: item.state,
-                                reason: String(item.error || interruptionReasons.get(downloadId) || '')
+                                reason: String(item.error || interruptionReason || '')
                             });
                         }
                     });
@@ -209,6 +216,37 @@ document.addEventListener('DOMContentLoaded', function() {
             settle(reject, error instanceof Error ? error : new Error(String(error)));
         }
     });
+
+    // Lists that fit on screen or in one run need just the final stable sort.
+    // Once the limit is exceeded, keep the worst accepted item at the root.
+    const sinkWorstEntry = (entries, index, compare) => {
+        const start = index;
+        const entry = entries[index];
+        // A replacement often belongs near a leaf. Follow the worse child
+        // down, then find the insertion point on this path from below. This
+        // avoids comparing a long URL against the new item on every level.
+        let child = index * 2 + 1;
+        while (child < entries.length) {
+            const right = child + 1;
+            if (right < entries.length && compare(entries[right], entries[child]) > 0) child = right;
+            if (index === start && compare(entries[child], entry) <= 0) return;
+            entries[index] = entries[child];
+            index = child;
+            child = index * 2 + 1;
+        }
+        while (index > start) {
+            const parent = Math.floor((index - 1) / 2);
+            if (parent === start || compare(entries[parent], entry) >= 0) break;
+            entries[index] = entries[parent];
+            index = parent;
+        }
+        entries[index] = entry;
+    };
+    const buildWorstFirstHeap = (entries, compare) => {
+        for (let index = Math.floor(entries.length / 2) - 1; index >= 0; index--) {
+            sinkWorstEntry(entries, index, compare);
+        }
+    };
 
     // --- Tab UI Control ---
     const tabButtons = document.querySelectorAll('.tab-button');
@@ -957,8 +995,8 @@ document.addEventListener('DOMContentLoaded', function() {
             const shouldSort = Boolean(UI.sortUrlsBeforeRunCheckbox?.checked);
             const normalizeLine = createListUrlNormalizer();
             const seenUrls = UI.removeDuplicatesCheckbox?.checked ? new Set() : null;
-            const collator = shouldSort ? new Intl.Collator(undefined, { sensitivity: 'base' }) : null;
-            const compareEntries = (a, b) => collator.compare(a.url, b.url) || a.order - b.order;
+            const compareUrls = shouldSort ? new Intl.Collator(undefined, { sensitivity: 'base' }).compare : null;
+            const compareEntries = (a, b) => compareUrls(a.url, b.url) || a.order - b.order;
             let acceptedCount = 0;
 
             const completed = await visitUrlTextLines(rawText, (rawUrl) => {
@@ -997,32 +1035,15 @@ document.addEventListener('DOMContentLoaded', function() {
                 // stable full sort, including URLs equal under base collation.
                 if (urls.length < CONFIG.MAX_URLS_PER_RUN) {
                     urls.push({ url: normalizedUrl, order });
-                    let index = urls.length - 1;
-                    while (index > 0) {
-                        const parent = Math.floor((index - 1) / 2);
-                        if (compareEntries(urls[index], urls[parent]) <= 0) break;
-                        const entry = urls[index];
-                        urls[index] = urls[parent];
-                        urls[parent] = entry;
-                        index = parent;
-                    }
-                } else if (collator.compare(normalizedUrl, urls[0].url) < 0) {
-                    // A new entry always has a later order than the current
-                    // heap, so a collation tie cannot improve the worst entry.
-                    urls[0] = { url: normalizedUrl, order };
-                    let index = 0;
-                    while (true) {
-                        const left = index * 2 + 1;
-                        const right = left + 1;
-                        let worst = index;
-                        if (left < urls.length && compareEntries(urls[left], urls[worst]) > 0) worst = left;
-                        if (right < urls.length && compareEntries(urls[right], urls[worst]) > 0) worst = right;
-                        if (worst === index) break;
-                        const entry = urls[index];
-                        urls[index] = urls[worst];
-                        urls[worst] = entry;
-                        index = worst;
-                    }
+                    return;
+                }
+                if (order === CONFIG.MAX_URLS_PER_RUN) buildWorstFirstHeap(urls, compareEntries);
+                // A later collation tie cannot improve the worst entry.
+                const worst = urls[0];
+                if (compareUrls(normalizedUrl, worst.url) < 0) {
+                    worst.url = normalizedUrl;
+                    worst.order = order;
+                    sinkWorstEntry(urls, 0, compareEntries);
                 }
             }, isCancelled);
             if (!completed) return null;
@@ -4498,7 +4519,8 @@ document.addEventListener('DOMContentLoaded', function() {
       // either pass normalized tabs or request validation of stored records.
       const inspectSessionWindows = (tabs, urlCache = null) => {
         let groupMetadataByKey;
-        const windowPrivacyByKey = new Map();
+        // Single-window sessions need no per-window hash table.
+        let firstWindow, firstPrivacy, otherWindows;
 
         for (const tab of tabs) {
           if (urlCache && !getValidatedSessionTabUrl(tab, urlCache)) return -1;
@@ -4507,9 +4529,14 @@ document.addEventListener('DOMContentLoaded', function() {
             : String(tab.windowId);
           // Legacy records without incognito belong to normal windows.
           const incognito = tab.incognito === true;
-          const previousPrivacy = windowPrivacyByKey.get(windowKey);
+          if (firstWindow === undefined) {
+            firstWindow = windowKey;
+            firstPrivacy = incognito;
+          }
+          const previousPrivacy = windowKey === firstWindow
+            ? firstPrivacy : otherWindows?.get(windowKey);
           if (previousPrivacy !== undefined && previousPrivacy !== incognito) return -1;
-          if (previousPrivacy === undefined) windowPrivacyByKey.set(windowKey, incognito);
+          if (previousPrivacy === undefined) (otherWindows ??= new Map()).set(windowKey, incognito);
 
           if (!Number.isSafeInteger(tab.groupId) || tab.groupId < 0) continue;
           // The per-tab check has validated the field types and required
@@ -4525,7 +4552,7 @@ document.addEventListener('DOMContentLoaded', function() {
             return -1;
           }
         }
-        return windowPrivacyByKey.size;
+        return firstWindow === undefined ? 0 : 1 + (otherWindows?.size ?? 0);
       };
 
       const isValidSessionHostname = (hostname) => {
@@ -4991,52 +5018,28 @@ document.addEventListener('DOMContentLoaded', function() {
         // avoids sorting/copying as many as 250,000 imported sessions merely to
         // render the first screenful. compareSessionRenderEntries() follows the
         // previous pinned-first/newest-first/stable-storage-order semantics.
-        const isWorse = (a, b) => compareSessionRenderEntries(a, b) > 0;
-        const bubbleUpWorst = (startIndex) => {
-          let index = startIndex;
-          while (index > 0) {
-            const parent = Math.floor((index - 1) / 2);
-            if (!isWorse(heap[index], heap[parent])) break;
-            const entry = heap[index];
-            heap[index] = heap[parent];
-            heap[parent] = entry;
-            index = parent;
-          }
-        };
-        const sinkDownWorst = (startIndex) => {
-          let index = startIndex;
-          while (true) {
-            const left = index * 2 + 1;
-            const right = left + 1;
-            let worst = index;
-            if (left < heap.length && isWorse(heap[left], heap[worst])) worst = left;
-            if (right < heap.length && isWorse(heap[right], heap[worst])) worst = right;
-            if (worst === index) break;
-            const entry = heap[index];
-            heap[index] = heap[worst];
-            heap[worst] = entry;
-            index = worst;
-          }
-        };
-
         // A refined query must see every previous match, including hidden rows.
         const previousIndices = refinesPrevious && previous.indices ? previous.indices : null;
         const scanCount = previousIndices ? previousIndices.length : allSessions.length;
-        let matchingIndices = searchTerm ? [] : null;
+        let matchingIndices = null;
         for (let position = 0; position < scanCount; position += 1) {
           const index = previousIndices ? previousIndices[position] : position;
           const session = allSessions[index];
           if (!matchesSearch(session)) continue;
           matchCount += 1;
-          if (matchingIndices) {
-            if (matchingIndices.length < SESSION_SEARCH_INDEX_LIMIT) matchingIndices.push(index);
-            else matchingIndices = null; // Discard overflow; never refine a partial index.
-          }
-
           if (heap.length < limit) {
             heap.push({ session, index, timestamp: getSessionTimestamp(session) });
-            bubbleUpWorst(heap.length - 1);
           } else {
+            if (matchCount === limit + 1) {
+              // Until overflow, refinement filters the complete rendered list.
+              // Copy storage indices before heapifying so ties remain stable.
+              if (searchTerm) matchingIndices = heap.map(entry => entry.index);
+              buildWorstFirstHeap(heap, compareSessionRenderEntries);
+            }
+            if (matchingIndices) {
+              if (matchingIndices.length < SESSION_SEARCH_INDEX_LIMIT) matchingIndices.push(index);
+              else matchingIndices = null; // Never refine a partial index.
+            }
             const worst = heap[0];
             const pinned = session.isPinned === true;
             const worstPinned = worst.session.isPinned === true;
@@ -5046,8 +5049,10 @@ document.addEventListener('DOMContentLoaded', function() {
             const timestamp = getSessionTimestamp(session);
             if ((pinned && !worstPinned) || timestamp > worst.timestamp) {
               // Equal timestamps preserve the earlier storage index.
-              heap[0] = { session, index, timestamp };
-              sinkDownWorst(0);
+              worst.session = session;
+              worst.index = index;
+              worst.timestamp = timestamp;
+              sinkWorstEntry(heap, 0, compareSessionRenderEntries);
             }
           }
         }
