@@ -44,7 +44,7 @@
 
     const matchesHostnameRule = (hostname, rawRule) => {
         const rule = parseHostnameRule(rawRule) || normalizeHostname(rawRule);
-        return Boolean(rule) && (hostname === rule || hostname.endsWith(`.${rule}`));
+        return lunaToolsMatchesDomain(hostname, rule);
     };
 
     // Class creation (including private-name/prototype initialization) is

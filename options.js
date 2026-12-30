@@ -336,8 +336,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (typeof id !== 'string') return false;
         return id.trim().length > 0 && id.length <= MAX_SESSION_ID_LENGTH && !CONTROL_CHARACTER_REGEX.test(id);
     };
-    const isValidListName = (name) => {
-        const normalizedName = normalizeListName(name);
+    const isValidNormalizedListName = (normalizedName) => {
         return Boolean(normalizedName) &&
             normalizedName.length <= MAX_LIST_NAME_LENGTH &&
             !CONTROL_CHARACTER_REGEX.test(normalizedName) &&
@@ -380,9 +379,10 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         const normalized = Object.create(null);
-        for (const [name, list] of Object.entries(value)) {
+        for (const name of Object.keys(value)) {
+            const list = value[name];
             const normalizedName = normalizeListName(name);
-            if (!isValidListName(normalizedName) || !isRecord(list) || typeof list.urls !== 'string') {
+            if (!isValidNormalizedListName(normalizedName) || !isRecord(list) || typeof list.urls !== 'string') {
                 throw new Error(`URL 목록 '${name}'의 데이터가 올바르지 않습니다.`);
             }
             if (hasOwn(normalized, normalizedName)) {
@@ -396,7 +396,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 createdAt: typeof list.createdAt === 'string' ? list.createdAt : new Date().toISOString()
             };
         }
-        return Object.fromEntries(Object.entries(normalized));
+        return { ...normalized };
     };
 
     const isValidBackupHostname = (hostname) => {
@@ -487,9 +487,8 @@ document.addEventListener('DOMContentLoaded', () => {
         let firstWindow, firstPrivacy, otherWindows;
 
         for (const tab of tabs) {
-            const windowKey = tab.windowId === undefined || tab.windowId === null
-                ? 'single-window'
-                : String(tab.windowId);
+            // Present IDs have already passed Number.isInteger.
+            const windowKey = tab.windowId ?? 'single-window';
             const incognito = tab.incognito === true;
             if (firstWindow === undefined) {
                 firstWindow = windowKey;
@@ -519,7 +518,7 @@ document.addEventListener('DOMContentLoaded', () => {
         return firstWindow === undefined ? 0 : 1 + (otherWindows?.size ?? 0);
     };
 
-    const normalizeSessions = (value) => {
+    const normalizeSessions = (value, validateOnly = false) => {
         if (!Array.isArray(value)) {
             throw new Error('세션 데이터의 형식이 올바르지 않습니다.');
         }
@@ -532,7 +531,9 @@ document.addEventListener('DOMContentLoaded', () => {
         const urlCache = new Map();
         // Reuse only the last validated hostname within this backup.
         const validation = { validHost: null };
-        return value.map((session, sessionIndex) => {
+        // Export writes the untouched input. Validate one session at a time
+        // without retaining a second database of normalized records.
+        const normalizeSession = (session, sessionIndex) => {
             const sessionName = typeof session?.name === 'string' ? session.name.trim() : '';
             const validSession = isRecord(session) &&
                 isValidSessionId(session.id) &&
@@ -561,7 +562,7 @@ document.addEventListener('DOMContentLoaded', () => {
             }
             seenSessionIds.add(sessionIdKey);
 
-            const normalizedTabs = session.tabs.map((tab, tabIndex) => {
+            const normalizeTab = (tab, tabIndex) => {
                 if (!isRecord(tab)) {
                     throw new Error(`${sessionIndex + 1}번째 세션의 ${tabIndex + 1}번째 탭 데이터가 올바르지 않습니다.`);
                 }
@@ -588,19 +589,14 @@ document.addEventListener('DOMContentLoaded', () => {
                     throw new Error(`${sessionIndex + 1}번째 세션의 ${tabIndex + 1}번째 탭 데이터가 올바르지 않습니다.`);
                 }
 
-                const normalizedTab = { url: normalizedUrl };
-                if (hasTitle) normalizedTab.title = tab.title;
-                if (hasPinned) normalizedTab.pinned = tab.pinned;
-                if (hasIncognito) normalizedTab.incognito = tab.incognito;
-                if (hasGroupId) normalizedTab.groupId = tab.groupId;
-                if (hasWindowId) normalizedTab.windowId = tab.windowId;
+                let groupInfo;
                 const groupId = hasGroupId ? tab.groupId : -1;
                 if (groupId >= 0) {
                     const tabContext = `${sessionIndex + 1}번째 세션의 ${tabIndex + 1}번째 탭`;
                     if (tab.pinned === true) {
                         throw new Error(`${tabContext}은 고정 탭과 탭 그룹 상태를 동시에 가질 수 없습니다.`);
                     }
-                    normalizedTab.groupInfo = normalizeSessionGroupInfo(
+                    groupInfo = normalizeSessionGroupInfo(
                         tab.groupInfo,
                         tabContext,
                         { requireComplete: true }
@@ -610,11 +606,29 @@ document.addEventListener('DOMContentLoaded', () => {
                         const tabContext = `${sessionIndex + 1}번째 세션의 ${tabIndex + 1}번째 탭`;
                         throw new Error(`${tabContext}의 탭 그룹 데이터가 그룹 ID와 일치하지 않습니다.`);
                     }
-                    normalizedTab.groupInfo = null;
+                    groupInfo = null;
                 }
+                if (validateOnly) return;
+                const normalizedTab = { url: normalizedUrl };
+                if (hasTitle) normalizedTab.title = tab.title;
+                if (hasPinned) normalizedTab.pinned = tab.pinned;
+                if (hasIncognito) normalizedTab.incognito = tab.incognito;
+                if (hasGroupId) normalizedTab.groupId = tab.groupId;
+                if (hasWindowId) normalizedTab.windowId = tab.windowId;
+                if (groupInfo !== undefined) normalizedTab.groupInfo = groupInfo;
                 return normalizedTab;
-            });
+            };
 
+            // Window, privacy and group checks use only fields just validated
+            // above. Export needs no URL/title copies. Restore still constructs
+            // fresh allowlisted records, never passing the raw input to storage.
+            let normalizedTabs;
+            if (validateOnly) {
+                session.tabs.forEach(normalizeTab);
+                normalizedTabs = session.tabs;
+            } else {
+                normalizedTabs = session.tabs.map(normalizeTab);
+            }
             const windowCount = validateSessionMetadata(normalizedTabs, `${sessionIndex + 1}번째 세션`);
 
             if (windowCount > MAX_BACKUP_WINDOWS_PER_SESSION) {
@@ -625,6 +639,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 throw new Error(`${sessionIndex + 1}번째 세션의 고정 상태가 올바르지 않습니다.`);
             }
 
+            if (validateOnly) return;
             const normalizedSession = {
                 id: session.id,
                 name: sessionName,
@@ -632,7 +647,9 @@ document.addEventListener('DOMContentLoaded', () => {
             };
             if (hasOwn(session, 'isPinned')) normalizedSession.isPinned = session.isPinned;
             return normalizedSession;
-        });
+        };
+        if (validateOnly) return value.forEach(normalizeSession);
+        return value.map(normalizeSession);
     };
 
     const getBackupEnvelopeMode = (rawBackupData) => {
@@ -671,7 +688,7 @@ document.addEventListener('DOMContentLoaded', () => {
         return knownKeys.filter(key => hasOwn(rawArea, key));
     };
 
-    const normalizeBackupData = (rawBackupData) => {
+    const normalizeBackupData = (rawBackupData, { validateOnly = false } = {}) => {
         if (!rawBackupData || typeof rawBackupData !== 'object' || Array.isArray(rawBackupData)) {
             throw new Error('유효하지 않은 백업 파일 형식입니다.');
         }
@@ -720,9 +737,10 @@ document.addEventListener('DOMContentLoaded', () => {
             normalizedLocal[STORAGE_KEYS.SAVED_URL_LISTS] = normalizeSavedUrlLists(localRaw[STORAGE_KEYS.SAVED_URL_LISTS]);
         }
         if (hasOwn(localRaw, STORAGE_KEYS.SESSIONS)) {
-            normalizedLocal[STORAGE_KEYS.SESSIONS] = normalizeSessions(localRaw[STORAGE_KEYS.SESSIONS]);
+            normalizedLocal[STORAGE_KEYS.SESSIONS] = normalizeSessions(localRaw[STORAGE_KEYS.SESSIONS], validateOnly);
         }
 
+        if (validateOnly) return;
         return {
             sync: normalizedSync,
             local: normalizedLocal,
@@ -1009,7 +1027,7 @@ document.addEventListener('DOMContentLoaded', () => {
             // restored. Do not present that copy as a usable full backup.
             let validationError = null;
             try {
-                normalizeBackupData(backupData);
+                normalizeBackupData(backupData, { validateOnly: true });
             } catch (error) {
                 validationError = error;
             }

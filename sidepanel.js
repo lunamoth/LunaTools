@@ -1058,14 +1058,31 @@ document.addEventListener('DOMContentLoaded', function() {
         let urlDisplayCountCache = null;
         const countRunnableUrlsForDisplay = (text) => {
             const removeDuplicates = Boolean(UI.removeDuplicatesCheckbox?.checked);
-            if (urlDisplayCountCache?.text === text &&
-                urlDisplayCountCache.removeDuplicates === removeDuplicates) {
-                return urlDisplayCountCache;
+            const previous = urlDisplayCountCache;
+            if (previous && previous.removeDuplicates === removeDuplicates) {
+                if (previous.text === text) return previous;
+                // A completed prefix ending in LF already fills the display cap.
+                // Any edit after that boundary cannot affect this count. The
+                // actual run still validates and sorts the entire current text.
+                if (previous.cappedEnd && text.length >= previous.cappedEnd &&
+                    text.startsWith(previous.text.slice(0, previous.cappedEnd))) {
+                    previous.text = text;
+                    return previous;
+                }
             }
 
-            clearTimeout(urlDisplayCountCache?.timerId);
-            const scan = { text, removeDuplicates, count: 0, hasText: false, pending: true, timerId: null };
+            if (previous?.pending) clearTimeout(previous.timerId);
+            const scan = { text, removeDuplicates, count: 0, hasText: false, pending: true, timerId: null, cappedEnd: 0 };
             urlDisplayCountCache = scan;
+            // One line cannot have a duplicate, and needs no chunk scheduler.
+            const firstBreak = text.indexOf('\n');
+            if (firstBreak < 0 || firstBreak === text.length - 1) {
+                const line = text.trim();
+                scan.hasText = Boolean(line);
+                scan.count = line && normalizeUrlForOpening(line) ? 1 : 0;
+                scan.pending = false;
+                return scan;
+            }
             const normalizeLine = createListUrlNormalizer();
             const seenUrls = removeDuplicates ? new Set() : null;
             let start = 0;
@@ -1075,18 +1092,19 @@ document.addEventListener('DOMContentLoaded', function() {
                 const startedAt = performance.now();
                 let lines = 0;
                 while (start <= text.length) {
-                    const end = text.indexOf('\n', start);
+                    const end = start === 0 ? firstBreak : text.indexOf('\n', start);
                     const trimmed = text.slice(start, end < 0 ? text.length : end).trim();
                     if (trimmed) {
                         scan.hasText = true;
                         const normalizedUrl = normalizeLine(trimmed);
-                        if (normalizedUrl && (!seenUrls || !seenUrls.has(normalizedUrl))) {
-                            seenUrls?.add(normalizedUrl);
-                            scan.count += 1;
+                        if (normalizedUrl) {
+                            // Set.size already represents the exact distinct count.
+                            scan.count = seenUrls ? seenUrls.add(normalizedUrl).size : scan.count + 1;
                         }
                     }
 
                     if (end < 0 || scan.count === CONFIG.MAX_URLS_PER_RUN) {
+                        if (end >= 0) scan.cappedEnd = end + 1;
                         scan.pending = false;
                         return;
                     }
@@ -1143,8 +1161,7 @@ document.addEventListener('DOMContentLoaded', function() {
             nextSuffixByBase?.set(normalizedBase, counter);
             return candidate;
         };
-        const isValidListName = (name) => {
-            const normalizedName = normalizeListName(name);
+        const isValidNormalizedListName = (normalizedName) => {
             return Boolean(normalizedName) &&
                 normalizedName.length <= CONFIG.MAX_LIST_NAME_LENGTH &&
                 !CONTROL_CHARACTER_REGEX.test(normalizedName) &&
@@ -1156,9 +1173,10 @@ document.addEventListener('DOMContentLoaded', function() {
             if (!value || typeof value !== 'object' || Array.isArray(value)) return safeMap;
 
             let usedNames, nextSuffixByBase;
-            for (const [key, list] of Object.entries(value)) {
+            for (const key of Object.keys(value)) {
+                const list = value[key];
                 let normalizedName = normalizeListName(key);
-                if (!isValidListName(normalizedName)) continue;
+                if (!isValidNormalizedListName(normalizedName)) continue;
                 if (!list || typeof list !== 'object' || Array.isArray(list) || typeof list.urls !== 'string') continue;
                 if (hasOwnListKey(safeMap, normalizedName)) {
                     usedNames ??= new Set(Object.keys(safeMap));
@@ -1208,9 +1226,10 @@ document.addEventListener('DOMContentLoaded', function() {
                 throw new Error('저장된 URL 목록 데이터의 형식이 올바르지 않습니다.');
             }
 
-            for (const [key, list] of Object.entries(value)) {
+            for (const key of Object.keys(value)) {
+                const list = value[key];
                 const normalizedName = normalizeListName(key);
-                if (!isValidListName(normalizedName)) {
+                if (!isValidNormalizedListName(normalizedName)) {
                     throw new Error(`저장된 URL 목록 '${key}'의 이름이 올바르지 않습니다.`);
                 }
                 if (!list || typeof list !== 'object' || Array.isArray(list) || typeof list.urls !== 'string') {
@@ -1848,8 +1867,9 @@ document.addEventListener('DOMContentLoaded', function() {
         };
 
         const getElementHeightWithMargins = (element) => {
-            if (!element || getComputedStyle(element).display === 'none') return 0;
+            if (!element) return 0;
             const style = getComputedStyle(element);
+            if (style.display === 'none') return 0;
             let height = element.offsetHeight;
             height += parseFloat(style.marginTop) || 0;
             height += parseFloat(style.marginBottom) || 0;
@@ -1858,12 +1878,12 @@ document.addEventListener('DOMContentLoaded', function() {
 
         let setCardHeightTimeout = null;
         const scheduleSetCardHeight = () => {
-            if (setCardHeightTimeout) {
-                cancelAnimationFrame(setCardHeightTimeout);
-            }
+            // Read live layout once per frame, even when input, controls and
+            // the observer all request measurement in the same task.
+            if (setCardHeightTimeout !== null) return;
             setCardHeightTimeout = requestAnimationFrame(() => {
-                _setCardHeightInternal();
                 setCardHeightTimeout = null;
+                _setCardHeightInternal();
             });
         };
 
@@ -2083,6 +2103,10 @@ document.addEventListener('DOMContentLoaded', function() {
 
         const handleStopProcess = () => resetToIdle(CONFIG.TEXT.STOPPED_BY_USER, true);
 
+        const setLabel = (element, label) => {
+            if (element.textContent !== label) element.textContent = label;
+        };
+
         const updateCurrentListIndicator = () => {
             if (!UI.currentListIndicator) return;
             if (state.loadedListName) {
@@ -2090,11 +2114,11 @@ document.addEventListener('DOMContentLoaded', function() {
                 if (state.isDirty) {
                     text += ' (수정됨)';
                 }
-                UI.currentListIndicator.textContent = text;
-                UI.currentListIndicator.style.display = 'block';
+                setLabel(UI.currentListIndicator, text);
+                setInlineStyleIfChanged(UI.currentListIndicator, 'display', 'block');
             } else {
-                UI.currentListIndicator.textContent = '';
-                UI.currentListIndicator.style.display = 'none';
+                setLabel(UI.currentListIndicator, '');
+                setInlineStyleIfChanged(UI.currentListIndicator, 'display', 'none');
             }
              scheduleSetCardHeight();
         };
@@ -2106,8 +2130,8 @@ document.addEventListener('DOMContentLoaded', function() {
             if (UI.startRunButton) {
                 UI.startRunButton.classList.remove(CONFIG.CSS.SUCCESS_BTN_CLASS);
                 if (viewState === 'input') {
-                    UI.startRunButton.textContent = isCounting ? `${CONFIG.TEXT.RUN} (집계 중…)` :
-                        (displayCount > 0 ? CONFIG.TEXT.RUN_COUNT(displayCount) : CONFIG.TEXT.RUN);
+                    setLabel(UI.startRunButton, isCounting ? `${CONFIG.TEXT.RUN} (집계 중…)` :
+                        (displayCount > 0 ? CONFIG.TEXT.RUN_COUNT(displayCount) : CONFIG.TEXT.RUN));
                     UI.startRunButton.disabled = !state.runOptionsReady || runOptionRefreshNeeded ||
                         pendingRunOptionWrites > 0 || state.isPreparingRun || isCounting || displayCount === 0;
                 } else if (viewState === 'complete') {
@@ -2135,20 +2159,21 @@ document.addEventListener('DOMContentLoaded', function() {
 
             if (UI.saveListButton) {
                 if (state.loadedListName && state.isDirty) {
-                    UI.saveListButton.textContent = '🔄️';
+                    setLabel(UI.saveListButton, '🔄️');
                     UI.saveListButton.title = '현재 목록 업데이트';
                     UI.saveListButton.disabled = false;
                 } else {
-                    UI.saveListButton.textContent = '💾';
+                    setLabel(UI.saveListButton, '💾');
                     UI.saveListButton.title = '새 목록으로 저장 / 현재 목록 업데이트';
                     UI.saveListButton.disabled = !hasText;
                 }
             }
-            updateListControlStates();
+            // Only a pending scan of leading whitespace may not yet know
+            // whether a nonblank line exists further down.
+            updateListControlStates(isCounting && !hasText ? undefined : hasText);
         };
 
-        const updateListControlStates = () => {
-            const hasText = UI.urlInput && UI.urlInput.value.trim().length > 0;
+        const updateListControlStates = (hasText = UI.urlInput && UI.urlInput.value.trim().length > 0) => {
             const listSelected = UI.savedListsDropdown && UI.savedListsDropdown.value !== '';
 
             [UI.sortUrlsButton, UI.deduplicateUrlsButton].forEach(btn => {
@@ -2186,7 +2211,7 @@ document.addEventListener('DOMContentLoaded', function() {
 
         const saveLists = async (lists) => {
             try {
-                const safeLists = Object.fromEntries(Object.entries(toSafeListMap(lists)));
+                const safeLists = { ...toSafeListMap(lists) };
                 await chrome.storage.local.set({ [CONFIG.URL_LISTS_KEY]: safeLists });
                 return true;
             } catch (e) {
@@ -3067,9 +3092,10 @@ document.addEventListener('DOMContentLoaded', function() {
             let renamedDuplicateListNames = 0;
             let skippedInvalidListStructures = 0;
 
-            for (const [key, importedList] of Object.entries(importedJson)) {
+            for (const key of Object.keys(importedJson)) {
+                const importedList = importedJson[key];
                 const normalizedName = normalizeListName(key);
-                if (!isValidListName(normalizedName)) {
+                if (!isValidNormalizedListName(normalizedName)) {
                     skippedInvalidListNames += 1;
                     console.warn(`Skipping unsafe or invalid list name during import: ${key}`);
                     continue;
@@ -4150,29 +4176,16 @@ document.addEventListener('DOMContentLoaded', function() {
             if(UI.modalCancelBtn) UI.modalCancelBtn.addEventListener('click', () => Modal.hide(false));
             if(UI.modalOverlay) UI.modalOverlay.addEventListener('click', (e) => { if (e.target === UI.modalOverlay) Modal.hide(undefined); });
 
-            const observer = new MutationObserver((mutationsList, observer) => {
-                for(const mutation of mutationsList) {
-                    if (mutation.type === 'childList' || mutation.type === 'characterData' ||
-                        (mutation.type === 'attributes' && (mutation.attributeName === 'style' || mutation.attributeName === 'class' || mutation.attributeName === 'value'))) {
-                        scheduleSetCardHeight();
-                        return;
-                    }
-                }
-            });
-            const observerConfig = {
-                childList: true, subtree: true, characterData: true,
-                // The callback never acts on disabled/checked/selected/open.
-                attributes: true, attributeFilter: ['style', 'class', 'value']
-            };
-            const observeElements = [
-                UI.urlQueue, UI.currentListIndicator, UI.inputWrapperContent,
-                UI.inputControlButtonsWrapper, UI.runningWrapperScrollableContent,
-                UI.runningWrapperStickyHeader, UI.optionsListWrapper, UI.progressStats, UI.progressBar,
-                UI.sectionCardContainer
-            ];
-            observeElements.forEach(el => {
-                if (el) observer.observe(el, observerConfig);
-            });
+            // Both wrappers and all observed controls are permanent children
+            // of the same card. The native filter already selects every change
+            // that can request a layout update.
+            const observer = new MutationObserver(scheduleSetCardHeight);
+            if (UI.sectionCardContainer) {
+                observer.observe(UI.sectionCardContainer, {
+                    childList: true, subtree: true, characterData: true,
+                    attributes: true, attributeFilter: ['style', 'class', 'value']
+                });
+            }
             window.addEventListener('resize', scheduleSetCardHeight);
             await resetToIdle();
             await Promise.all([loadOptions(), loadSavedLists()]);
@@ -4524,9 +4537,8 @@ document.addEventListener('DOMContentLoaded', function() {
 
         for (const tab of tabs) {
           if (urlCache && !getValidatedSessionTabUrl(tab, urlCache)) return -1;
-          const windowKey = tab.windowId === undefined || tab.windowId === null
-            ? 'single-window'
-            : String(tab.windowId);
+          // The validated or normalized tab has an integer ID if present.
+          const windowKey = tab.windowId ?? 'single-window';
           // Legacy records without incognito belong to normal windows.
           const incognito = tab.incognito === true;
           if (firstWindow === undefined) {
@@ -4991,6 +5003,15 @@ document.addEventListener('DOMContentLoaded', function() {
         const previous = sessionSearchResults.get(allSessions);
         // Exact hits need neither heap storage nor scan/comparator closures.
         if (previous?.term === searchTerm) return previous.result;
+        // Retain only the bounded first screen for a large, unchanged
+        // snapshot. Clearing the input drops all filtered indices at once.
+        if (!searchTerm && previous?.unfiltered) {
+          const result = previous.unfiltered;
+          sessionSearchResults.set(allSessions, { term: searchTerm, result });
+          return result;
+        }
+        const unfiltered = searchTerm && allSessions.length > limit
+          ? (previous?.term === '' ? previous.result : previous?.unfiltered) : undefined;
         const refinesPrevious = previous && searchTerm.includes(previous.term);
 
         const matchesSearch = (session) => {
@@ -5007,7 +5028,7 @@ document.addEventListener('DOMContentLoaded', function() {
           // Filtering preserves pin/date/storage order, even for equal dates.
           const sessions = previous.result.sessions.filter(matchesSearch);
           const result = { sessions, matchCount: sessions.length };
-          sessionSearchResults.set(allSessions, { term: searchTerm, result });
+          sessionSearchResults.set(allSessions, { term: searchTerm, result, unfiltered });
           return result;
         }
 
@@ -5060,7 +5081,7 @@ document.addEventListener('DOMContentLoaded', function() {
         heap.sort(compareSessionRenderEntries);
         const sessions = heap.map(entry => entry.session);
         const result = { sessions, matchCount };
-        sessionSearchResults.set(allSessions, { term: searchTerm, result, indices: matchingIndices });
+        sessionSearchResults.set(allSessions, { term: searchTerm, result, indices: matchingIndices, unfiltered });
         return result;
       };
 

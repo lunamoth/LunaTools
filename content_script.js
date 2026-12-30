@@ -71,6 +71,14 @@ function lunaToolsPlainDomain(entry) {
   return hostname.includes('xn--') ? null : hostname;
 }
 
+// Test the label boundary without constructing a dotted suffix per rule.
+function lunaToolsMatchesDomain(hostname, rule) {
+  if (!rule) return false;
+  const boundary = hostname.length - rule.length - 1;
+  return hostname === rule ||
+    (boundary >= 0 && hostname.charCodeAt(boundary) === 46 && hostname.endsWith(rule));
+}
+
 // Site and drag settings live in sync. Avoid delivering large local session
 // changes to every open page. Older engines expose only the global event.
 function lunaToolsOnSyncChange(listener) {
@@ -259,10 +267,9 @@ async function lunaToolsWriteTextToClipboard(text) {
 (async () => {
   'use strict';
 
-  // Subframes still receive the gesture and media shortcuts, but they never
-  // run the top-frame site lock/block logic. Do not allocate its state,
-  // rule caches or helper closures in every advertising/player iframe.
-  function initializeTopFrameSiteSettings() {
+  // Most pages have no rules. Create the parser closures and their caches
+  // only after a current settings read finds at least one rule.
+  function createSiteRuleMatchers() {
     function normalizeHostname(value) {
       return String(value || '').trim().toLowerCase().replace(/\.+$/, '');
     }
@@ -332,7 +339,8 @@ async function lunaToolsWriteTextToClipboard(text) {
     function parseSiteRuleUncached(entry, allowPath) {
       if (!entry) return null;
       const domain = lunaToolsPlainDomain(entry);
-      if (domain) return allowPath ? { hostname: domain, literalPathQueryHash: '/' } : { hostname: domain };
+      // A plain hostname carries no scheme, port or path constraints.
+      if (domain) return domain;
 
       const hasHttpScheme = /^https?:\/\//i.test(entry);
       // The lock field accepts hostnames. In the block field, a bare word is a keyword.
@@ -365,16 +373,12 @@ async function lunaToolsWriteTextToClipboard(text) {
       }
     }
 
-    // Both operands are already normalized by the URL check and rule parser.
-    function matchesHostnameRule(hostname, rule) {
-      return Boolean(rule) && (hostname === rule || hostname.endsWith(`.${rule}`));
-    }
-
     function matchesLockedSiteRule(currentUrl, rawRule, comparison) {
       const rule = parseSiteRule(String(rawRule || '').trim());
+      if (typeof rule === 'string') return lunaToolsMatchesDomain(comparison.hostname, rule);
       return Boolean(
         rule &&
-        matchesHostnameRule(comparison.hostname, rule.hostname) &&
+        lunaToolsMatchesDomain(comparison.hostname, rule.hostname) &&
         (!rule.port || getEffectiveUrlPort(currentUrl) === rule.port)
       );
     }
@@ -469,6 +473,7 @@ async function lunaToolsWriteTextToClipboard(text) {
       if (!ruleText) return false;
 
       const structuredRule = parseSiteRule(ruleText, true);
+      if (typeof structuredRule === 'string') return lunaToolsMatchesDomain(comparison.hostname, structuredRule);
       if (!structuredRule) {
         if (currentUrl.href.includes(ruleText)) return true;
         if (!/[^\x21-\x7e]|%[0-9a-f]{2}/i.test(ruleText)) return false;
@@ -494,7 +499,7 @@ async function lunaToolsWriteTextToClipboard(text) {
         return comparison.formHref.includes(keyword);
       }
 
-      if (!matchesHostnameRule(comparison.hostname, structuredRule.hostname)) {
+      if (!lunaToolsMatchesDomain(comparison.hostname, structuredRule.hostname)) {
         return false;
       }
 
@@ -547,6 +552,20 @@ async function lunaToolsWriteTextToClipboard(text) {
       return true;
     }
 
+    return {
+      normalizeHostname, matchesLockedSiteRule, matchesBlockedSiteRule,
+      invalidate(changes) {
+        if (changes.lockedSites) siteRuleParseCaches[0]?.clear();
+        if (changes.blockedSites) {
+          siteRuleParseCaches[1]?.clear();
+          siteKeywordCache?.clear();
+        }
+      }
+    };
+  }
+
+  function initializeTopFrameSiteSettings() {
+    let matchers;
     const SITE_SETTINGS_RECHECK_INTERVAL_MS = 1000;
     let siteSettingsUnloadHandler = null;
     let siteSettingsRecheckerInitialized = false;
@@ -621,10 +640,13 @@ async function lunaToolsWriteTextToClipboard(text) {
         siteSettingsHasRules = Boolean((Array.isArray(lockedSites) && lockedSites.length) ||
           (Array.isArray(blockedSites) && blockedSites.length));
         if (!siteSettingsHasRules) {
+          matchers = undefined;
           setSiteLockEnabled(false);
           return false;
         }
         // Only share derived values within this exact URL and settings snapshot.
+        const { normalizeHostname, matchesLockedSiteRule, matchesBlockedSiteRule } =
+          matchers ??= createSiteRuleMatchers();
         const currentUrl = new URL(checkedHref);
         const comparison = { hostname: normalizeHostname(currentUrl.hostname) };
         if (Array.isArray(blockedSites) && blockedSites.some(rule => matchesBlockedSiteRule(currentUrl, rule, comparison))) {
@@ -680,11 +702,7 @@ async function lunaToolsWriteTextToClipboard(text) {
       try {
         lunaToolsOnSyncChange(changes => {
           if (changes.lockedSites || changes.blockedSites) {
-            if (changes.lockedSites) siteRuleParseCaches[0]?.clear();
-            if (changes.blockedSites) {
-              siteRuleParseCaches[1]?.clear();
-              siteKeywordCache?.clear();
-            }
+            matchers?.invalidate(changes);
             recheckSiteSettings();
           }
         });
@@ -1076,43 +1094,37 @@ async function lunaToolsWriteTextToClipboard(text) {
           trailingSlash: match[4]
         };
       }
-      findPagePattern(url) {
+      findPagePattern(url, parsedUrl) {
         const cachedResult = this.urlPatternCache.get(url);
         if (cachedResult !== undefined) return cachedResult;
-
-        let parsedUrl;
-        try {
-          parsedUrl = new URL(url);
-        } catch (_) {
-          this.urlPatternCache.set(url, null);
-          return null;
-        }
 
         // Read only top-level query parameters. A nested URL such as
         // ?redirect=https://example.com/?page=2 must not become pagination.
         // Keep the first spelling/value per key, even if it is invalid.
         // Keep at most three candidates and stop on the highest priority.
-        const keys = KB_NAV_CONFIG.patterns.pageQueryKeys;
-        const queryEntries = [];
-        for (const [queryKey, value] of parsedUrl.searchParams) {
-          const rank = keys.indexOf(queryKey.toLowerCase());
-          if (rank < 0 || queryEntries[rank] !== undefined) continue;
-          queryEntries[rank] = null;
-          if (!/^\d{1,4}$/.test(value)) continue;
-          const currentPage = parseInt(value, 10);
-          if (currentPage < KB_NAV_CONFIG.navigation.MIN_PAGE || currentPage > KB_NAV_CONFIG.navigation.MAX_PAGE) continue;
-          queryEntries[rank] = {
-            kind: 'query',
-            queryKey,
-            currentPage,
-            pageWidth: /^0\d/.test(value) ? value.length : 0
-          };
-          if (rank === 0) break;
-        }
-        for (const patternInfo of queryEntries) {
-          if (!patternInfo) continue;
-          this.urlPatternCache.set(url, patternInfo);
-          return patternInfo;
+        if (parsedUrl.search) {
+          const keys = KB_NAV_CONFIG.patterns.pageQueryKeys;
+          const queryEntries = [];
+          for (const [queryKey, value] of parsedUrl.searchParams) {
+            const rank = keys.indexOf(queryKey.toLowerCase());
+            if (rank < 0 || queryEntries[rank] !== undefined) continue;
+            queryEntries[rank] = null;
+            if (!/^\d{1,4}$/.test(value)) continue;
+            const currentPage = parseInt(value, 10);
+            if (currentPage < KB_NAV_CONFIG.navigation.MIN_PAGE || currentPage > KB_NAV_CONFIG.navigation.MAX_PAGE) continue;
+            queryEntries[rank] = {
+              kind: 'query',
+              queryKey,
+              currentPage,
+              pageWidth: /^0\d/.test(value) ? value.length : 0
+            };
+            if (rank === 0) break;
+          }
+          for (const patternInfo of queryEntries) {
+            if (!patternInfo) continue;
+            this.urlPatternCache.set(url, patternInfo);
+            return patternInfo;
+          }
         }
 
         const pathname = parsedUrl.pathname;
@@ -1152,14 +1164,7 @@ async function lunaToolsWriteTextToClipboard(text) {
         this.urlPatternCache.set(url, null);
         return null;
       }
-      generateNewUrl(currentUrl, patternInfo, direction) {
-        let parsedUrl;
-        try {
-          parsedUrl = new URL(currentUrl);
-        } catch (_) {
-          return currentUrl;
-        }
-
+      generateNewUrl(currentUrl, patternInfo, direction, parsedUrl) {
         if (patternInfo.kind === 'date') {
           const { year, month, day, monthWidth, dayWidth, trailingSlash } = patternInfo;
           const nextDate = new Date(Date.UTC(year, month - 1, day));
@@ -1217,8 +1222,8 @@ async function lunaToolsWriteTextToClipboard(text) {
         parsedUrl.pathname = parsedUrl.pathname.replace(patternInfo.regex, newPageStringInMatch);
         return parsedUrl.href;
       }
-      shouldIgnoreUrl(url) {
-        const pathname = new URL(url).pathname;
+      shouldIgnoreUrl(parsedUrl) {
+        const pathname = parsedUrl.pathname;
         return KB_NAV_CONFIG.patterns.ignore.some(pattern => pattern.test(pathname));
       }
       clearCache() { this.urlPatternCache.clear(); }
@@ -1310,7 +1315,6 @@ async function lunaToolsWriteTextToClipboard(text) {
         const direction = event.key === 'ArrowRight' ? 1 : -1;
 
         const currentUrl = window.location.href;
-        if (this.urlPageFinder.shouldIgnoreUrl(currentUrl)) return;
 
         // SPA가 class/style만 바꿔 링크를 교체해도 현재 DOM 기준으로 찾는다.
         const targetUrl = this._determineTargetUrl(currentUrl, direction);
@@ -1333,9 +1337,6 @@ async function lunaToolsWriteTextToClipboard(text) {
             lunaToolsIsProtectedInputEvent({ target: document.activeElement }, { includeControls: true })) return;
         const currentUrl = window.location.href;
         if (currentUrl !== sourceUrl) return;
-        if (this.urlPageFinder.shouldIgnoreUrl(currentUrl)) {
-          return;
-        }
         // The SPA can replace or hide rel=next/prev between keydown and
         // this debounced callback. Re-read the current link.
         const targetUrl = this._determineTargetUrl(currentUrl, direction);
@@ -1356,9 +1357,13 @@ async function lunaToolsWriteTextToClipboard(text) {
         }
       }
       _determineTargetUrl(currentUrl, direction) {
-        const urlPatternInfo = this.urlPageFinder.findPagePattern(currentUrl);
+        // Keep one private URL per decision. Generation can mutate it only
+        // after the ignore and pattern checks. The delayed commit starts fresh.
+        const parsedUrl = new URL(currentUrl);
+        if (this.urlPageFinder.shouldIgnoreUrl(parsedUrl)) return null;
+        const urlPatternInfo = this.urlPageFinder.findPagePattern(currentUrl, parsedUrl);
         if (urlPatternInfo) {
-          const targetUrl = this.urlPageFinder.generateNewUrl(currentUrl, urlPatternInfo, direction);
+          const targetUrl = this.urlPageFinder.generateNewUrl(currentUrl, urlPatternInfo, direction, parsedUrl);
           if (targetUrl !== currentUrl) return targetUrl;
         }
         return this.domLinkFinder.findNavigationLink(direction);

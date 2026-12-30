@@ -255,13 +255,14 @@
         #disconnectedMediaPlayHandlerByElement = new WeakMap();
         #pendingDetachedCleanupByElement = new WeakMap();
         #pendingDetachedMediaRefs = new Set();
-        #hasSetupMedia = false;
         #userHasInteracted = false; 
         #targetVolume = 1.0;
         #allowNewSetup = false;
 
         hasRoutedMedia() {
-            return this.#hasSetupMedia;
+            // The set is pruned on toggles and removals. A routed element
+            // can be detached and still playable, so keep its live WeakRef.
+            return this.#trackedMediaRefs.size !== 0;
         }
 
         hasDetachedMedia() {
@@ -376,23 +377,21 @@
         }
 
         handleAddedNodes() {
-            if (!this.#hasSetupMedia || !this.#audioContext || !this.hasDetachedMedia()) return;
-            // Additions only reconcile detached routes. Removals and full
-            // scans already prune the complete set of routed media.
-            this.#pruneDeadDetachedMediaRefs();
-            if (!this.#pendingDetachedMediaRefs.size && !this.#disconnectedMediaRefs.size) return;
+            if (!this.hasRoutedMedia() || !this.#audioContext || !this.hasDetachedMedia()) return;
+            this.#restoreAddedMedia(this.#pendingDetachedMediaRefs);
+            this.#restoreAddedMedia(this.#disconnectedMediaRefs);
+        }
 
-            // Reinsertions only need attention for media already tracked by this
-            // processor. Walking every descendant of every added DOM subtree here
-            // duplicated the debounced new-media scan and could synchronously stall
-            // large SPAs even after the booster had been turned off.
-            // Each lifecycle creates its own WeakRef objects, so the sets
-            // cannot contain the same reference. Keep snapshot semantics while
-            // avoiding a new hash table and rehashing every tracked reference.
-            const trackedRefs = [...this.#pendingDetachedMediaRefs, ...this.#disconnectedMediaRefs];
-            for (const mediaRef of trackedRefs) {
+        #restoreAddedMedia(refs) {
+            // A successful reconnect deletes the current ref. A failed
+            // reconnect keeps its existing ref. No new route is created.
+            for (const mediaRef of refs) {
                 const media = mediaRef.deref();
-                if (!media || !media.isConnected) continue;
+                if (!media) {
+                    refs.delete(mediaRef);
+                    continue;
+                }
+                if (!media.isConnected) continue;
 
                 this.#cancelPendingDetachedCleanup(media);
                 const audioComponents = this.#setup(media, false);
@@ -476,7 +475,7 @@
 
         async reconnectDisconnectedMedia() {
             this.#pruneDeadMediaRefs();
-            if (!this.#hasSetupMedia || this.#disconnectedMediaRefs.size === 0) return;
+            if (!this.hasRoutedMedia() || this.#disconnectedMediaRefs.size === 0) return;
 
             if (!(await this.#getOrCreateAudioContext())) return;
 
@@ -541,7 +540,7 @@
         }
 
         cleanupRemovedNodes() {
-            if (!this.#hasSetupMedia) return;
+            if (!this.hasRoutedMedia()) return;
             this.#pruneDeadDetachedMediaRefs();
 
             // DOM removal can include hundreds of thousands of unrelated nodes,
@@ -720,7 +719,6 @@
             };
             // Store the source immediately after creation so later retries never
             // call createMediaElementSource() twice for the same media element.
-            this.#hasSetupMedia = true;
             this.#sourceNodeMap.set(mediaElement, audioComponents);
             this.#trackedMediaRefs.add(new WeakRef(mediaElement));
             this.#connectAudioComponents(mediaElement, audioComponents);
@@ -849,8 +847,8 @@
         }
 
         #stopUnusedDOMObserver() {
-            // No createMediaElementSource() succeeded: there is no audio graph
-            // to reconnect while OFF. ON will observe and scan the live DOM again.
+            // No live route remains to reconnect while OFF. ON will observe
+            // and scan the live DOM again, including accessible shadow roots.
             if (!this.#domObserver || this.#audioProcessor.hasRoutedMedia()) return;
             this.#domObserver.disconnect();
             for (const rootNode of this.#observedMutationRoots) {
@@ -998,6 +996,7 @@
                     for (const mutation of mutationsList) {
                         if (mutation.type !== 'childList' || !mutation.removedNodes.length) continue;
                         this.#audioProcessor.cleanupRemovedNodes();
+                        this.#stopUnusedDOMObserver();
                         this.#pruneDetachedMutationRoots();
                         break;
                     }
@@ -1039,6 +1038,7 @@
                 }
                 if (hasRemovedNodes) {
                     this.#audioProcessor.cleanupRemovedNodes();
+                    if (!this.#requestedActivation && !this.#isActivated) this.#stopUnusedDOMObserver();
                     this.#pruneDetachedMutationRoots();
                 }
                 if (hasAddedNodes) {
