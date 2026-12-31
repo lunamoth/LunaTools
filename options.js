@@ -312,20 +312,31 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const getValuesFromTextarea = (textarea) => {
         if (!textarea) return [];
-        return textarea.value
-            .split('\n')
-            .map(s => s.trim())
-            .filter(Boolean);
+        const lines = textarea.value.split('\n');
+        let count = 0;
+        for (const line of lines) {
+            const trimmed = line.trim();
+            if (trimmed) lines[count++] = trimmed;
+        }
+        lines.length = count;
+        return lines;
     };
 
     const normalizeStringArray = (value) => {
         if (value === undefined) return [];
-        if (!Array.isArray(value) || value.some(item => typeof item !== 'string')) {
+        if (!Array.isArray(value)) {
             throw new Error('사이트 설정 목록 데이터의 형식이 올바르지 않습니다.');
         }
-        return value
-            .map(item => item.trim())
-            .filter(Boolean);
+        const normalized = [];
+        // forEach preserves the existing behavior for sparse arrays.
+        value.forEach(item => {
+            if (typeof item !== 'string') {
+                throw new Error('사이트 설정 목록 데이터의 형식이 올바르지 않습니다.');
+            }
+            const trimmed = item.trim();
+            if (trimmed) normalized.push(trimmed);
+        });
+        return normalized;
     };
 
     const hasOwn = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
@@ -373,7 +384,7 @@ document.addEventListener('DOMContentLoaded', () => {
         return normalized;
     };
 
-    const normalizeSavedUrlLists = (value) => {
+    const normalizeSavedUrlLists = (value, validateOnly = false) => {
         if (!isRecord(value)) {
             throw new Error('저장된 URL 목록 데이터의 형식이 올바르지 않습니다.');
         }
@@ -391,12 +402,18 @@ document.addEventListener('DOMContentLoaded', () => {
             if (hasOwn(list, 'createdAt') && typeof list.createdAt !== 'string') {
                 throw new Error(`URL 목록 '${name}'의 생성 시각 데이터가 올바르지 않습니다.`);
             }
+            // Export verifies the original data. Only the names are
+            // needed for collision checks, never a second copy of each list.
+            if (validateOnly) {
+                normalized[normalizedName] = true;
+                continue;
+            }
             normalized[normalizedName] = {
                 urls: list.urls,
                 createdAt: typeof list.createdAt === 'string' ? list.createdAt : new Date().toISOString()
             };
         }
-        return { ...normalized };
+        if (!validateOnly) return { ...normalized };
     };
 
     const isValidBackupHostname = (hostname) => {
@@ -734,7 +751,7 @@ document.addEventListener('DOMContentLoaded', () => {
             normalizedLocal[STORAGE_KEYS.MULTI_URL_OPTIONS] = normalizeMultiUrlOptions(localRaw[STORAGE_KEYS.MULTI_URL_OPTIONS]);
         }
         if (hasOwn(localRaw, STORAGE_KEYS.SAVED_URL_LISTS)) {
-            normalizedLocal[STORAGE_KEYS.SAVED_URL_LISTS] = normalizeSavedUrlLists(localRaw[STORAGE_KEYS.SAVED_URL_LISTS]);
+            normalizedLocal[STORAGE_KEYS.SAVED_URL_LISTS] = normalizeSavedUrlLists(localRaw[STORAGE_KEYS.SAVED_URL_LISTS], validateOnly);
         }
         if (hasOwn(localRaw, STORAGE_KEYS.SESSIONS)) {
             normalizedLocal[STORAGE_KEYS.SESSIONS] = normalizeSessions(localRaw[STORAGE_KEYS.SESSIONS], validateOnly);

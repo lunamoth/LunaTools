@@ -756,46 +756,27 @@
             // Reuse the existing debounced path when metadata confirms that a
             // dynamically attached MediaStream is ready, without adding polling.
             this.#audioProcessor.handleAddedNodes();
-            this.#queueAddedNodes([mediaElement]);
+            if (this.#rememberAddedNode(mediaElement)) this.#schedulePendingNodeScan();
         }
 
-        #queueAddedNodes(nodes) {
-            // The pending full scan already covers connected additions. Keep
-            // the queue bounded even when a page inserts a very large subtree.
-            if (this.#needsFullDocumentScan) {
-                this.#schedulePendingNodeScan();
-                return;
-            }
-            for (const node of nodes) {
-                if (!this.#shouldQueueAddedNode(node) || this.#pendingAddedNodes.has(node)) continue;
-
-                if (this.#pendingAddedNodes.size >= CONFIG.MAX_PENDING_NODE_COUNT) {
-                    this.#pendingAddedNodes.clear();
-                    this.#needsFullDocumentScan = true;
-                    break;
-                }
+        // Keep only the original bounded set. Do not visit a mutation twice
+        // to decide whether to queue it and then discover the same node.
+        #rememberAddedNode(node) {
+            if (!this.#shouldQueueAddedNode(node)) return false;
+            if (this.#needsFullDocumentScan || this.#pendingAddedNodes.has(node)) return true;
+            if (this.#pendingAddedNodes.size >= CONFIG.MAX_PENDING_NODE_COUNT) {
+                this.#pendingAddedNodes.clear();
+                this.#needsFullDocumentScan = true;
+            } else {
                 this.#pendingAddedNodes.add(node);
             }
-
-            if (this.#pendingAddedNodes.size > 0 || this.#needsFullDocumentScan) {
-                this.#schedulePendingNodeScan();
-            }
+            return true;
         }
 
         #shouldQueueAddedNode(node) {
             return node?.nodeType === Node.ELEMENT_NODE ||
                 node?.nodeType === Node.DOCUMENT_FRAGMENT_NODE ||
                 node?.nodeType === Node.DOCUMENT_NODE;
-        }
-
-        #hasRelevantMutationNodes(nodes) {
-            // Text/comment-only additions cannot discover a new media element
-            // or shadow host. Existing audio-route reconciliation still sees
-            // all mutations, preserving its fallback recovery behavior.
-            for (const node of nodes) {
-                if (this.#shouldQueueAddedNode(node)) return true;
-            }
-            return false;
         }
 
         #shouldQueueAttributeTarget(target) {
@@ -1007,21 +988,28 @@
                 let hasScanCandidate = false;
                 const shouldScan = this.#requestedActivation;
                 for (const mutation of mutationsList) {
+                    const collect = shouldScan && !(hasScanCandidate && this.#needsFullDocumentScan);
                     if (mutation.type === 'attributes') {
-                        if (this.#shouldQueueAttributeTarget(mutation.target)) {
+                        if ((collect || !hasAddedNodes) && this.#shouldQueueAttributeTarget(mutation.target)) {
                             hasAddedNodes = true;
-                            hasScanCandidate = true;
+                            if (collect && this.#rememberAddedNode(mutation.target)) hasScanCandidate = true;
                         }
                     } else {
                         if (mutation.addedNodes.length) {
+                            // Text-only changes still reconcile existing audio routes.
                             hasAddedNodes = true;
-                            if (shouldScan && !hasScanCandidate) {
-                                hasScanCandidate = this.#hasRelevantMutationNodes(mutation.addedNodes);
+                            if (collect) {
+                                for (const node of mutation.addedNodes) {
+                                    if (!this.#rememberAddedNode(node)) continue;
+                                    hasScanCandidate = true;
+                                    if (this.#needsFullDocumentScan) break;
+                                }
                             }
                         }
                         if (mutation.removedNodes.length) hasRemovedNodes = true;
                     }
-                    if (hasAddedNodes && hasRemovedNodes && (!shouldScan || hasScanCandidate)) break;
+                    if (hasAddedNodes && hasRemovedNodes &&
+                        (!shouldScan || (hasScanCandidate && this.#needsFullDocumentScan))) break;
                 }
 
                 // OFF 상태에서는 새 DOM의 ShadowRoot/하위 요소를 매번 전수
@@ -1041,23 +1029,8 @@
                     if (!this.#requestedActivation && !this.#isActivated) this.#stopUnusedDOMObserver();
                     this.#pruneDetachedMutationRoots();
                 }
-                if (hasAddedNodes) {
-                    this.#audioProcessor.handleAddedNodes();
-                    if (shouldScan && hasScanCandidate) {
-                        // Consume mutation nodes lazily; the bounded queue can
-                        // stop without copying every node in a huge batch.
-                        const isMediaAttribute = target => this.#shouldQueueAttributeTarget(target);
-                        this.#queueAddedNodes((function* () {
-                            for (const mutation of mutationsList) {
-                                if (mutation.type === 'attributes') {
-                                    if (isMediaAttribute(mutation.target)) yield mutation.target;
-                                } else {
-                                    yield* mutation.addedNodes;
-                                }
-                            }
-                        })());
-                    }
-                }
+                if (hasAddedNodes) this.#audioProcessor.handleAddedNodes();
+                if (hasScanCandidate) this.#schedulePendingNodeScan();
             });
 
             // Observe the stable Document node so replacing documentElement cannot

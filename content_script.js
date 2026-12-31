@@ -434,6 +434,21 @@ async function lunaToolsWriteTextToClipboard(text) {
             keys.add(key);
           }
           if (keys.size === expectedParams.size) return true;
+          // One repeated key only needs one bounded native lookup, even
+          // if its last required occurrence is missing. Stream huge URLs.
+          if (keys.size === 1 && currentParams.size <= 2048) {
+            const available = currentParams.getAll(keys.values().next().value);
+            // Each wildcard needs one occurrence, regardless of order. Mark
+            // exact hits as consumed with a value outside the string domain.
+            if (available.length < expectedParams.size) return false;
+            for (const value of expectedParams.values()) {
+              if (value === '') continue;
+              const index = available.indexOf(value);
+              if (index < 0) return false;
+              available[index] = null;
+            }
+            return true;
+          }
         }
       }
 
@@ -457,11 +472,14 @@ async function lunaToolsWriteTextToClipboard(text) {
         const remaining = entry.values.get(value);
         if (remaining === 1) entry.values.delete(value);
         else if (remaining > 1) entry.values.set(value, remaining - 1);
+        // Once all exact values and enough distinct occurrences exist,
+        // later parameters cannot invalidate this key or the whole rule.
+        if (entry.available >= entry.total && entry.values.size === 0) {
+          required.delete(key);
+          if (required.size === 0) return true;
+        }
       }
-      for (const entry of required.values()) {
-        if (entry.available < entry.total || entry.values.size !== 0) return false;
-      }
-      return true;
+      return required.size === 0;
     }
 
     function normalizeUrlEscapes(text) {
@@ -1989,6 +2007,9 @@ async function lunaToolsWriteTextToClipboard(text) {
     const CURRENCY_OPERATOR_SOURCE = String.raw`(?:${COMPOUND_NUMERIC_OPERATOR_PATTERN_SOURCE}|:|\bto\b)`;
     const CURRENCY_SIGN_PREFIX = String.raw`(?:[+\-\u2212\uFE63\uFF0D][\t\p{Zs}]*)?`;
     const CURRENCY_OPERAND_PREFIX = String.raw`(?:${CURRENCY_SIGN_PREFIX}${CURRENCY_CONTEXT_TOKEN_PATTERN_SOURCE}[\t\p{Zs}]*(?:${CURRENCY_SIGN_PREFIX}[$＄£￡¥￥₩€₹₺₱₪฿][\t\p{Zs}]*)?)?`;
+    // Every left-hand compound/ratio needs one of these operators.
+    // A cheap negative test avoids repeated full-prefix grammar searches.
+    const HAS_CURRENCY_OPERATOR = new RegExp(CURRENCY_OPERATOR_SOURCE, 'iu');
     const CURRENCY_COMPOUND_LEFT_CONTEXT_REGEX = new RegExp(
         String.raw`(?:${NUMERIC_CONTEXT_VALUE_PATTERN_SOURCE})\s*(?:${CURRENCY_CONTEXT_TOKEN_PATTERN_SOURCE}\s*)?(?:${CURRENCY_QUALIFIER_SOURCE}\s*)?${CURRENCY_OPERATOR_SOURCE}\s*${CURRENCY_OPERAND_PREFIX}$`, 'iu'
     );
@@ -3036,6 +3057,12 @@ async function lunaToolsWriteTextToClipboard(text) {
         }
     };
 
+    // Built only on first conversion. Cache fixed, non-global patterns
+    // (two symbol modes) without retaining any selection or match results.
+    const currencyAmountPatterns = [];
+    const currencyPrefixPatterns = [];
+    let strictAmountRegex, koreanSuffixRegex, symbolPrefixRegex;
+
     const TextExtractor = {
         _getCurrencyAmountPatternSource: function({ lazyKoreanNumber = false } = {}) {
             const numeric = NUMERIC_TOKEN_PATTERN_SOURCE;
@@ -3051,16 +3078,21 @@ async function lunaToolsWriteTextToClipboard(text) {
         },
         _isStrictCurrencyAmountText: function(amountText) {
             if (Utils.isInvalidString(amountText)) return false;
-            const source = TextExtractor._getCurrencyAmountPatternSource();
-            return new RegExp(`^(?:${source})$`, 'iu').test(amountText.trim());
+            if (!strictAmountRegex) {
+                const source = TextExtractor._getCurrencyAmountPatternSource();
+                strictAmountRegex = new RegExp(`^(?:${source})$`, 'iu');
+            }
+            return strictAmountRegex.test(amountText.trim());
         },
         _getKoreanCurrencyGrammarSuffixPatternSource: function() {
             return KOREAN_CURRENCY_GRAMMAR_SUFFIX_PATTERN_SOURCE;
         },
         _getKoreanCurrencyGrammarSuffix: function(followingText, currencyToken = '') {
-            const suffixSource = TextExtractor._getKoreanCurrencyGrammarSuffixPatternSource();
-            const suffixMatch = new RegExp(`^(${suffixSource})(?![\\p{L}\\p{M}\\p{N}\\p{Pc}])`, 'u')
-                .exec(String(followingText || ''));
+            if (!koreanSuffixRegex) {
+                const suffixSource = TextExtractor._getKoreanCurrencyGrammarSuffixPatternSource();
+                koreanSuffixRegex = new RegExp(`^(${suffixSource})(?![\\p{L}\\p{M}\\p{N}\\p{Pc}])`, 'u');
+            }
+            const suffixMatch = koreanSuffixRegex.exec(String(followingText || ''));
             if (!suffixMatch) return null;
 
             const suffix = suffixMatch[1];
@@ -3195,11 +3227,12 @@ async function lunaToolsWriteTextToClipboard(text) {
                 return true;
             }
 
-            if (COMPOUND_NUMERIC_LEFT_CONTEXT_REGEX.test(beforeCandidate) ||
+            if ((HAS_CURRENCY_OPERATOR.test(beforeCandidate) &&
+                    (COMPOUND_NUMERIC_LEFT_CONTEXT_REGEX.test(beforeCandidate) ||
+                     CURRENCY_COMPOUND_LEFT_CONTEXT_REGEX.test(beforeCandidate) ||
+                     RATIO_NUMERIC_LEFT_CONTEXT_REGEX.test(beforeCandidate))) ||
                 COMPOUND_NUMERIC_RIGHT_CONTEXT_REGEX.test(afterCandidate) ||
-                CURRENCY_COMPOUND_LEFT_CONTEXT_REGEX.test(beforeCandidate) ||
                 CURRENCY_COMPOUND_RIGHT_CONTEXT_REGEX.test(afterCandidate) ||
-                RATIO_NUMERIC_LEFT_CONTEXT_REGEX.test(beforeCandidate) ||
                 RATIO_NUMERIC_RIGHT_CONTEXT_REGEX.test(afterCandidate)) {
                 return true;
             }
@@ -3328,6 +3361,23 @@ async function lunaToolsWriteTextToClipboard(text) {
         _getOptionalCurrencySymbolAmountPrefixSource: function() {
             return String.raw`(?:US\s*)?[\$＄]|C\$|A\$|HK\$|NZ\$|S\$|Mex\$|R\$|SFr\.?|RM|Rs\.?|Rp|[£￡¥￥₩€₹₺₱₪฿]|zł|Kč|Ft|лв`;
         },
+        _getCurrencyAmountPatterns: function(allowLeadingCurrencySymbol) {
+            const index = allowLeadingCurrencySymbol ? 1 : 0;
+            if (currencyAmountPatterns[index]) return currencyAmountPatterns[index];
+            const source = TextExtractor._getCurrencyAmountPatternSource();
+            const grammarAwareSource = TextExtractor._getCurrencyAmountPatternSource({ lazyKoreanNumber: true });
+            const optionalSymbolPrefix = allowLeadingCurrencySymbol
+                ? `(?:(?:${TextExtractor._getOptionalCurrencySymbolAmountPrefixSource()})\\s*)?`
+                : '';
+            const suffixSource = TextExtractor._getKoreanCurrencyGrammarSuffixPatternSource();
+            const grammarSuffixRegex = new RegExp(
+                `^\\s*(${optionalSymbolPrefix}(${grammarAwareSource}))(${suffixSource})(?![\\p{L}\\p{M}\\p{N}\\p{Pc}])`,
+                'iu'
+            );
+            const leadingRegex = new RegExp(`^\\s*(${optionalSymbolPrefix}(${source}))(?![a-zA-Z0-9ㄱ-ㅎㅏ-ㅣ가-힣])`, 'iu');
+            const trailingRegex = new RegExp(`(${optionalSymbolPrefix}(${source}))$`, 'iu');
+            return currencyAmountPatterns[index] = { grammarSuffixRegex, leadingRegex, trailingRegex };
+        },
         _extractLeadingAmountCandidate: function(
             text,
             { allowLeadingCurrencySymbol = false, currencyToken = '' } = {}
@@ -3350,21 +3400,11 @@ async function lunaToolsWriteTextToClipboard(text) {
                     }
                 }
             }
-            const source = TextExtractor._getCurrencyAmountPatternSource();
-            const grammarAwareSource = TextExtractor._getCurrencyAmountPatternSource({ lazyKoreanNumber: true });
-            const optionalSymbolPrefix = allowLeadingCurrencySymbol
-                ? `(?:(?:${TextExtractor._getOptionalCurrencySymbolAmountPrefixSource()})\\s*)?`
-                : '';
-            const suffixSource = TextExtractor._getKoreanCurrencyGrammarSuffixPatternSource();
-            const grammarSuffixRegex = new RegExp(
-                `^\\s*(${optionalSymbolPrefix}(${grammarAwareSource}))(${suffixSource})(?![\\p{L}\\p{M}\\p{N}\\p{Pc}])`,
-                'iu'
-            );
+            const { grammarSuffixRegex, leadingRegex } = TextExtractor._getCurrencyAmountPatterns(allowLeadingCurrencySymbol);
             const grammarSuffixMatch = grammarSuffixRegex.exec(text);
-            if (
-                grammarSuffixMatch &&
-                TextExtractor._getKoreanCurrencyGrammarSuffix(grammarSuffixMatch[3], currencyToken)
-            ) {
+            const validGrammarSuffix = grammarSuffixMatch &&
+                TextExtractor._getKoreanCurrencyGrammarSuffix(grammarSuffixMatch[3], currencyToken);
+            if (validGrammarSuffix) {
                 const grammarSuffix = grammarSuffixMatch[3];
                 const amountText = grammarSuffixMatch[2];
                 // "USD100이/이라도"는 100 뒤의 한국어 조사·어미이고,
@@ -3386,7 +3426,6 @@ async function lunaToolsWriteTextToClipboard(text) {
                 }
             }
 
-            const leadingRegex = new RegExp(`^\\s*(${optionalSymbolPrefix}(${source}))(?![a-zA-Z0-9ㄱ-ㅎㅏ-ㅣ가-힣])`, 'iu');
             const match = leadingRegex.exec(text);
             if (match) {
                 return TextExtractor._finalizeAmountCandidate(
@@ -3395,34 +3434,19 @@ async function lunaToolsWriteTextToClipboard(text) {
                 );
             }
 
-            const fallbackGrammarSuffixRegex = new RegExp(
-                `^\\s*(${optionalSymbolPrefix}(${grammarAwareSource}))(${suffixSource})(?![\\p{L}\\p{M}\\p{N}\\p{Pc}])`,
-                'iu'
-            );
-            const fallbackGrammarSuffixMatch = fallbackGrammarSuffixRegex.exec(text);
-            if (
-                !fallbackGrammarSuffixMatch ||
-                !TextExtractor._getKoreanCurrencyGrammarSuffix(fallbackGrammarSuffixMatch[3], currencyToken)
-            ) {
-                return null;
-            }
+            if (!validGrammarSuffix) return null;
 
             return TextExtractor._finalizeAmountCandidate(
                 text,
                 TextExtractor._normalizeCapturedAmountSpan(
-                    fallbackGrammarSuffixMatch[0],
-                    fallbackGrammarSuffixMatch[1],
+                    grammarSuffixMatch[0],
+                    grammarSuffixMatch[1],
                     0,
-                    fallbackGrammarSuffixMatch[2]
+                    grammarSuffixMatch[2]
                 )
             );
         },
         _extractTrailingAmountCandidate: function(text, { allowLeadingCurrencySymbol = false } = {}) {
-            const source = TextExtractor._getCurrencyAmountPatternSource();
-            const optionalSymbolPrefix = allowLeadingCurrencySymbol
-                ? `(?:(?:${TextExtractor._getOptionalCurrencySymbolAmountPrefixSource()})\\s*)?`
-                : '';
-            const trailingRegex = new RegExp(`(${optionalSymbolPrefix}(${source}))$`, 'iu');
             const trimmedText = text.trimEnd();
             // A non-anchored suffix search can retry a long Korean-number run
             // from every character for every later currency token. Narrow it
@@ -3436,9 +3460,10 @@ async function lunaToolsWriteTextToClipboard(text) {
                 searchStart -= 1;
             }
             if (!magnitudeSuffix && searchStart === trimmedText.length) return null;
+            const { trailingRegex } = TextExtractor._getCurrencyAmountPatterns(allowLeadingCurrencySymbol);
             if (allowLeadingCurrencySymbol && searchStart > 0) {
-                const prefixRegex = new RegExp(`(?:${TextExtractor._getOptionalCurrencySymbolAmountPrefixSource()})\\s*$`, 'iu');
-                const prefixMatch = prefixRegex.exec(trimmedText.slice(0, searchStart));
+                symbolPrefixRegex ??= new RegExp(`(?:${TextExtractor._getOptionalCurrencySymbolAmountPrefixSource()})\\s*$`, 'iu');
+                const prefixMatch = symbolPrefixRegex.exec(trimmedText.slice(0, searchStart));
                 if (prefixMatch) searchStart = prefixMatch.index;
             }
             // Preserve the original one-character numeric start boundary.
@@ -3579,9 +3604,10 @@ async function lunaToolsWriteTextToClipboard(text) {
                 ? originalText.slice(0, trailingAmountCandidate.startOffset).trimEnd()
                 : '';
             const trailingAmountAlreadyPrefixed = precedingCurrencyContext &&
-                Config.CURRENCY_PATTERNS.some(pattern => {
+                Config.CURRENCY_PATTERNS.some((pattern, index) => {
                     // Use a separate regex so the caller's global lastIndex is untouched.
-                    const prefixRegex = new RegExp(`(?:${pattern.regex.source})$`, pattern.regex.flags.replace('g', ''));
+                    const prefixRegex = currencyPrefixPatterns[index] ??=
+                        new RegExp(`(?:${pattern.regex.source})$`, pattern.regex.flags.replace('g', ''));
                     const prefixMatch = prefixRegex.exec(precedingCurrencyContext);
                     return prefixMatch && TextExtractor._isValidCurrencyTokenMatch(
                         precedingCurrencyContext, pattern.code, prefixMatch
@@ -3875,7 +3901,8 @@ async function lunaToolsWriteTextToClipboard(text) {
                         const digital = unit.category === 'digital_storage' || unit.category === 'data_rate';
                         // Record an operator after a complete physical unit even
                         // if the amount on its left was already rejected.
-                        if (!digital && !isWithinIgnoredRange(match)) {
+                        const ignored = ignoredRanges.length > 0 && isWithinIgnoredRange(match);
+                        if (!digital && !ignored) {
                             recordCompoundEnd(match.index + match[0].length);
                         }
                         // A rejected amount such as "USD 1M ± 2M" must not
@@ -3901,9 +3928,7 @@ async function lunaToolsWriteTextToClipboard(text) {
                             continue;
                         }
 
-                        if (isWithinIgnoredRange(match)) {
-                            continue;
-                        }
+                        if (ignored) continue;
 
                         const valueOffsetInMatch = match[0].indexOf(valueStr);
                         if (valueOffsetInMatch < 0) continue;

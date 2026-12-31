@@ -54,6 +54,7 @@
         // 프레임 시간 예산 초과와 실제 DOM/로직 예외를 구분합니다.
         // 예산 초과는 현재 하이라이트 계산만 건너뛰고 다음 프레임에서 재시도합니다.
         const DRAG_WORK_BUDGET_EXCEEDED = Symbol('LunaToolsDragWorkBudgetExceeded');
+        const visibilityOptions = { checkOpacity: true, checkVisibilityCSS: true };
 
         class DragSelector {
             // Ordinary browsing does not use the overlay/scan configuration.
@@ -110,7 +111,8 @@
             #selectionBox = null;
             #actionIndicator = null;
             #modifier = null;
-            #highlightedLinks = new Set();
+            #highlightedLinks = new Map();
+            #previewFrame = 0;
             #allLinksOnPage = [];
             #animationFrameId = null;
             #lastMouseEvent = null;
@@ -308,13 +310,15 @@
 
             #hasVisibleLinkRect(element, selectionRect = null, deadline = null) {
                 if (!element?.isConnected) return false;
-                for (const rect of element.getClientRects()) {
+                const rects = element.getClientRects();
+                for (let i = 0, count = rects.length; i < count; i++) {
+                    const rect = rects[i];
                     if (deadline !== null) this.#checkWorkBudget(deadline);
                     if (rect.width <= 0 || rect.height <= 0 ||
                         (selectionRect && !this.#isRectIntersecting(rect, selectionRect))) continue;
 
                     if (typeof element.checkVisibility === 'function') {
-                        return element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+                        return element.checkVisibility(visibilityOptions);
                     }
                     const style = window.getComputedStyle(element);
                     return style.display !== 'none' && style.visibility !== 'hidden' &&
@@ -419,6 +423,7 @@
                 for (let index = 0; index < queue.length; index += 1) {
                     if (!this.#isLinkScanTaskUsable(task)) return task.links;
                     const node = queue[index];
+                    queue[index] = null;
                     if (!node) continue;
                     // A live iterator keeps its place if the last visited element
                     // disappears between slices. It includes an element root.
@@ -478,6 +483,7 @@
                 for (let index = 0; index < queue.length; index += 1) {
                     if (!this.#isLinkScanTaskUsable(task)) return null;
                     const node = queue[index];
+                    queue[index] = null;
                     if (!node) continue;
                     const walker = document.createNodeIterator(node, NodeFilter.SHOW_ELEMENT);
                     let element = walker.nextNode();
@@ -624,10 +630,6 @@
                 if (indicatorStyle.top !== indicatorTop || indicatorStyle.getPropertyPriority('top')) indicatorStyle.top = indicatorTop;
             }
 
-            #getFinalSelectedLinks() {
-                return this.#getLinksInRect(this.#getSelectionRect());
-            }
-
             #getSelectionRect() {
                 const { clientX, clientY } = this.#lastMouseEvent;
                 // The press belongs to a point in the document. Hit testing and
@@ -642,49 +644,56 @@
                 };
             }
         
-            #getLinksInRect(selectionRect) {
-                const linksInRect = new Set();
-                const deadline = performance.now() + DragSelector.CONFIG.TIMING.MAX_SYNC_WORK_MS;
-                for (const link of this.#allLinksOnPage) {
-                    this.#checkWorkBudget(deadline);
-                    if (this.#hasVisibleLinkRect(link, selectionRect, deadline)) {
-                        linksInRect.add(link);
-                    }
-                }
-                this.#checkWorkBudget(deadline);
-                return linksInRect;
-            }
-
             #applyHighlightChanges(toAdd, toRemove) {
                 const highlightAttribute = DragSelector.CONFIG.ATTRIBUTES.HIGHLIGHT_OWNER;
-                for (const link of toRemove) {
-                    if (!this.#isDragging) return;
-                    if (link.getAttribute(highlightAttribute) === 'true') link.removeAttribute(highlightAttribute);
-                    this.#highlightedLinks.delete(link);
+                if (toRemove) {
+                    for (const link of toRemove) {
+                        if (!this.#isDragging) return;
+                        if (link.getAttribute(highlightAttribute) === 'true') link.removeAttribute(highlightAttribute);
+                        this.#highlightedLinks.delete(link);
+                    }
                 }
-                for (const link of toAdd) {
-                    if (!this.#isDragging) return;
-                    // DOM 변경이 동기 포커스 이벤트를 일으켜도
-                    // 해당 요소가 즉시 정리 대상에 포함되도록 먼저 기록합니다.
-                    this.#highlightedLinks.add(link);
-                    link.setAttribute(highlightAttribute, 'true');
+                if (toAdd) {
+                    for (const link of toAdd) {
+                        if (!this.#isDragging) return;
+                        // DOM 변경이 동기 포커스 이벤트를 일으켜도
+                        // 해당 요소가 즉시 정리 대상에 포함되도록 먼저 기록합니다.
+                        this.#highlightedLinks.set(link, this.#previewFrame);
+                        link.setAttribute(highlightAttribute, 'true');
+                    }
                 }
             }
         
             #updateLinkHighlights() {
                 const selectionRect = this.#getSelectionRect();
-                const currentLinksInRect = this.#getLinksInRect(selectionRect);
-            
-                const toRemove = [];
-                const toAdd = [];
-                for (const link of this.#highlightedLinks) {
-                    if (!currentLinksInRect.has(link)) toRemove.push(link);
+                // Measure every live rect, even on a stationary pointer. Mark
+                // existing hits in place and allocate only for changes. An
+                // interrupted frame never commits DOM edits or membership.
+                const frame = ++this.#previewFrame;
+                const highlighted = this.#highlightedLinks;
+                const deadline = performance.now() + DragSelector.CONFIG.TIMING.MAX_SYNC_WORK_MS;
+                let toRemove, toAdd;
+                let retained = 0;
+                for (const link of this.#allLinksOnPage) {
+                    this.#checkWorkBudget(deadline);
+                    if (!this.#hasVisibleLinkRect(link, selectionRect, deadline)) continue;
+                    const seen = highlighted.get(link);
+                    if (seen === undefined) {
+                        // Live DOM movement between scan slices may repeat a link.
+                        (toAdd ??= new Set()).add(link);
+                    } else if (seen !== frame) {
+                        highlighted.set(link, frame);
+                        retained++;
+                    }
                 }
-                for (const link of currentLinksInRect) {
-                    if (!this.#highlightedLinks.has(link)) toAdd.push(link);
+                this.#checkWorkBudget(deadline);
+                if (retained !== highlighted.size) {
+                    for (const link of highlighted.keys()) {
+                        if (highlighted.get(link) !== frame) (toRemove ??= []).push(link);
+                    }
                 }
 
-                if (toRemove.length > 0 || toAdd.length > 0) {
+                if (toRemove || toAdd) {
                     this.#applyHighlightChanges(toAdd, toRemove);
                     if (this.#isDragging) this.#updateIndicatorText();
                 }
@@ -870,7 +879,8 @@
                 this.#selectionBox = null;
                 this.#actionIndicator = null;
                 this.#modifier = null;
-                this.#highlightedLinks = new Set();
+                this.#highlightedLinks = new Map();
+                this.#previewFrame = 0;
                 // The fulfilled preview promise also points at this array. Final
                 // selection rescans the live document, so release the anchors now,
                 // even if a delayed open will remain pending for several minutes.
@@ -907,7 +917,7 @@
                 if (releaseTimer !== null) safely(() => clearTimeout(releaseTimer));
                 if (watchdogTimer !== null) safely(() => clearTimeout(watchdogTimer));
                 if (outsideDocumentTimer !== null) safely(() => clearTimeout(outsideDocumentTimer));
-                highlightedLinks.forEach(link => safely(() => {
+                highlightedLinks.forEach((_, link) => safely(() => {
                     if (link.getAttribute(C.ATTRIBUTES.HIGHLIGHT_OWNER) === 'true') {
                         link.removeAttribute(C.ATTRIBUTES.HIGHLIGHT_OWNER);
                     }

@@ -49,6 +49,10 @@ let unsavedExchangeRateTable = null;
 let tabCountBadgeUpdatePromise = null;
 let tabCountBadgeUpdateRequested = false;
 let lastBadgeCount = null;
+const BADGE_SNAPSHOT_MAX_AGE_MS = 30000;
+let badgeTabIds = null;
+let badgeSnapshotAt = 0;
+let badgeChangesDuringQuery = null;
 let tabMuteCommandQueue = Promise.resolve();
 let tabLayoutCommandQueue = Promise.resolve();
 
@@ -696,10 +700,60 @@ async function getExchangeRateForResponse(fromCurrency, toCurrency, { forceRefre
   };
 }
 
+function recordBadgeTabChange(tabId, exists) {
+  if (!Number.isInteger(tabId) || tabId < 0) {
+    // An incomplete event cannot be used to maintain an exact count.
+    badgeTabIds = null;
+    if (badgeChangesDuringQuery) badgeChangesDuringQuery.invalid = true;
+    return;
+  }
+  if (badgeTabIds) {
+    if (exists) badgeTabIds.add(tabId);
+    else badgeTabIds.delete(tabId);
+  }
+  // Replay events overlapping the asynchronous initial/reconciliation query.
+  // ID-based adds/deletes are idempotent even if the query already saw them.
+  badgeChangesDuringQuery?.changes.set(tabId, exists);
+}
+
+async function readTabCountForBadge() {
+  const now = Date.now();
+  const age = now - badgeSnapshotAt;
+  if (badgeTabIds && age >= 0 && age < BADGE_SNAPSHOT_MAX_AGE_MS) return badgeTabIds.size;
+
+  const pending = { changes: new Map(), invalid: false };
+  badgeChangesDuringQuery = pending;
+  try {
+    const tabs = await chrome.tabs.query({});
+    if (pending.invalid) {
+      badgeTabIds = null;
+      return tabs.length;
+    }
+    const ids = new Set();
+    for (const tab of tabs) {
+      if (!Number.isInteger(tab.id) || tab.id < 0 || ids.has(tab.id)) {
+        // Keep the original query count if an unusual Tab snapshot cannot
+        // be represented exactly by an ID set. Re-read on the next update.
+        badgeTabIds = null;
+        return tabs.length;
+      }
+      ids.add(tab.id);
+    }
+    for (const [id, exists] of pending.changes) {
+      if (exists) ids.add(id);
+      else ids.delete(id);
+    }
+    badgeTabIds = ids;
+    badgeSnapshotAt = Date.now();
+    return ids.size;
+  } finally {
+    badgeChangesDuringQuery = null;
+  }
+}
+
 async function performTabCountBadgeUpdate() {
   try {
-    const allTabs = await chrome.tabs.query({});
-    const tabCount = allTabs.length;
+    const tabCount = await readTabCountForBadge();
     if (tabCount === lastBadgeCount) return;
     const isAlertState = tabCount >= BADGE_ALERT_THRESHOLD;
 
@@ -714,6 +768,7 @@ async function performTabCountBadgeUpdate() {
     lastBadgeCount = tabCount;
   } catch (error) {
     lastBadgeCount = null;
+    badgeTabIds = null;
     console.error("LunaTools: 탭 개수 배지 업데이트 중 오류 발생.", error);
     try {
       await chrome.action.setBadgeText({ text: '' });
@@ -782,6 +837,7 @@ function configureSidePanelBehavior() {
 chrome.runtime.onInstalled.addListener(() => {
   ensureMergeTabsContextMenu();
   configureSidePanelBehavior();
+  badgeTabIds = null;
   void updateTabCountBadge();
 });
 
@@ -789,6 +845,7 @@ if (chrome.runtime.onStartup) {
   chrome.runtime.onStartup.addListener(() => {
     ensureMergeTabsContextMenu();
     configureSidePanelBehavior();
+    badgeTabIds = null;
     void updateTabCountBadge();
   });
 }
@@ -1375,166 +1432,189 @@ class TabManager {
     }
 
     return this._runDuplicateOperationSerially(lockKey, async () => {
-      const candidateTabIds = new Set([currentTab.id]);
+      // Only real duplicate groups need read scopes. A close, detach or
+      // replacement invalidates every outstanding snapshot for that ID.
+      const scopes = new Map([[currentTab.id, null]]);
       for (const entry of this._urlEntries(this.reverseUrlLookup.get(href))) {
-        if (entry.windowId === currentTab.windowId) candidateTabIds.add(entry.tabId);
+        if (entry.windowId === currentTab.windowId) scopes.set(entry.tabId, null);
       }
-      if (candidateTabIds.size <= 1) return;
-
-      const liveDuplicateTabs = [];
-      for (const tabId of candidateTabIds) {
-        try {
-          const liveTab = await chrome.tabs.get(tabId);
-          const liveUrl = this._refreshTabCacheFromLiveTab(liveTab);
-          // A pending close cannot provide a survivor or be issued again.
-          // The remaining live tabs can still be deduplicated independently.
-          if (liveTab.windowId === currentTab.windowId && liveUrl?.href === parsedUrl.href &&
-              !this._hasPendingTabNavigation(liveTab) && !this.pendingDuplicateRemovals.has(tabId)) {
-            liveDuplicateTabs.push(liveTab);
-          }
-        } catch (error) {
-          if (this._isTabNotFoundError(error)) {
-            this._removeUrlFromCache(tabId);
-            this._forgetTabCreationOrder(tabId);
+      if (scopes.size <= 1) return;
+      for (const id of scopes.keys()) scopes.set(id, beginLifecycleRead(id));
+      const isCurrent = id => lifecycleReads.get(id) === scopes.get(id);
+      try {
+        const liveDuplicateTabs = [];
+        for (const tabId of scopes.keys()) {
+          if (!isCurrent(tabId)) continue;
+          try {
+            const liveTab = await chrome.tabs.get(tabId);
+            if (!isCurrent(tabId)) continue;
+            const liveUrl = this._refreshTabCacheFromLiveTab(liveTab);
+            // A pending close cannot provide a survivor or be issued again.
+            // The remaining live tabs can still be deduplicated independently.
+            if (liveTab.windowId === currentTab.windowId && liveUrl?.href === parsedUrl.href &&
+                !this._hasPendingTabNavigation(liveTab) && !this.pendingDuplicateRemovals.has(tabId)) {
+              liveDuplicateTabs.push(liveTab);
+            }
+          } catch (error) {
+            if (isCurrent(tabId) && this._isTabNotFoundError(error)) {
+              this._removeUrlFromCache(tabId);
+              this._forgetTabCreationOrder(tabId);
+            }
           }
         }
-      }
-      if (liveDuplicateTabs.length <= 1) return;
+        if (liveDuplicateTabs.length <= 1) return;
 
-      const tabToKeep = this._selectDuplicateTabToKeep(
-        liveDuplicateTabs, currentTab.id, currentBecameDuplicate
-      );
-      // One URL per window, including grouped, split-view and restored tabs.
-      // Pinning affects which tab survives; it never exempts another duplicate.
-      const tabsToRemove = liveDuplicateTabs
-        .filter(tab => tab.id !== tabToKeep.id)
-        .sort((a, b) => this._compareTabAge(b, a));
+        const tabToKeep = this._selectDuplicateTabToKeep(
+          liveDuplicateTabs, currentTab.id, currentBecameDuplicate
+        );
+        // One URL per window, including grouped, split-view and restored tabs.
+        // Pinning affects which tab survives; it never exempts another duplicate.
+        const tabsToRemove = liveDuplicateTabs
+          .filter(tab => tab.id !== tabToKeep.id)
+          .sort((a, b) => this._compareTabAge(b, a));
 
-      for (const duplicateTab of tabsToRemove) {
-        try {
-          let [liveKeeper, liveDuplicate] = await Promise.all([
-            chrome.tabs.get(tabToKeep.id), chrome.tabs.get(duplicateTab.id)
-          ]);
-          const keeperUrl = this._refreshTabCacheFromLiveTab(liveKeeper);
-          const duplicateUrl = this._refreshTabCacheFromLiveTab(liveDuplicate);
-          if (liveKeeper.windowId !== currentTab.windowId || keeperUrl?.href !== parsedUrl.href ||
-              this._hasPendingTabNavigation(liveKeeper) ||
-              this.pendingDuplicateRemovals.has(liveKeeper.id)) return;
-          if (liveDuplicate.windowId !== currentTab.windowId || duplicateUrl?.href !== parsedUrl.href ||
-              this._hasPendingTabNavigation(liveDuplicate) ||
-              this.pendingDuplicateRemovals.has(liveDuplicate.id)) continue;
+        for (const duplicateTab of tabsToRemove) {
+          try {
+            if (!isCurrent(tabToKeep.id)) return;
+            if (!isCurrent(duplicateTab.id)) continue;
+            let [liveKeeper, liveDuplicate] = await Promise.all([
+              chrome.tabs.get(tabToKeep.id), chrome.tabs.get(duplicateTab.id)
+            ]);
+            if (!isCurrent(tabToKeep.id)) return;
+            if (!isCurrent(duplicateTab.id)) continue;
+            const keeperUrl = this._refreshTabCacheFromLiveTab(liveKeeper);
+            const duplicateUrl = this._refreshTabCacheFromLiveTab(liveDuplicate);
+            if (liveKeeper.windowId !== currentTab.windowId || keeperUrl?.href !== parsedUrl.href ||
+                this._hasPendingTabNavigation(liveKeeper) ||
+                this.pendingDuplicateRemovals.has(liveKeeper.id)) return;
+            if (liveDuplicate.windowId !== currentTab.windowId || duplicateUrl?.href !== parsedUrl.href ||
+                this._hasPendingTabNavigation(liveDuplicate) ||
+                this.pendingDuplicateRemovals.has(liveDuplicate.id)) continue;
 
-          const wasAccessed = (tab) => Number.isFinite(duplicateTab.lastAccessed) &&
-            Number.isFinite(tab.lastAccessed) && tab.lastAccessed > duplicateTab.lastAccessed;
-          const hasSameLayout = (tab) => (tab.groupId ?? -1) === (duplicateTab.groupId ?? -1) &&
-            (tab.splitViewId ?? -1) === (duplicateTab.splitViewId ?? -1);
-          // A changed URL/window is never a duplicate of the stale snapshot.
-          // Reconsider a changed selection or pin state on the next event.
-          if (wasAccessed(liveDuplicate) ||
-              !hasSameLayout(liveDuplicate) ||
-              Boolean(liveDuplicate.highlighted) !== Boolean(duplicateTab.highlighted) ||
-              Boolean(liveKeeper.pinned) !== Boolean(tabToKeep.pinned) ||
-              Boolean(liveDuplicate.pinned) !== Boolean(duplicateTab.pinned)) continue;
+            const wasAccessed = (tab) => Number.isFinite(duplicateTab.lastAccessed) &&
+              Number.isFinite(tab.lastAccessed) && tab.lastAccessed > duplicateTab.lastAccessed;
+            const hasSameLayout = (tab) => (tab.groupId ?? -1) === (duplicateTab.groupId ?? -1) &&
+              (tab.splitViewId ?? -1) === (duplicateTab.splitViewId ?? -1);
+            // A changed URL/window is never a duplicate of the stale snapshot.
+            // Reconsider a changed selection or pin state on the next event.
+            if (wasAccessed(liveDuplicate) ||
+                !hasSameLayout(liveDuplicate) ||
+                Boolean(liveDuplicate.highlighted) !== Boolean(duplicateTab.highlighted) ||
+                Boolean(liveKeeper.pinned) !== Boolean(tabToKeep.pinned) ||
+                Boolean(liveDuplicate.pinned) !== Boolean(duplicateTab.pinned)) continue;
 
-          if (liveDuplicate.active) {
-            await chrome.tabs.update(liveKeeper.id, { active: true });
+            if (liveDuplicate.active) {
+              await chrome.tabs.update(liveKeeper.id, { active: true });
+              if (!isCurrent(tabToKeep.id)) return;
+              if (!isCurrent(duplicateTab.id)) continue;
+              [liveKeeper, liveDuplicate] = await Promise.all([
+                chrome.tabs.get(tabToKeep.id), chrome.tabs.get(duplicateTab.id)
+              ]);
+              if (!isCurrent(tabToKeep.id)) return;
+              if (!isCurrent(duplicateTab.id)) continue;
+              if (!liveKeeper.active || liveDuplicate.active) continue;
+            }
+
+            // Groups and Split View do not preserve duplicates, but changes made
+            // while a deletion is being prepared still invalidate that snapshot.
+            const expectedHighlighted = Boolean(liveDuplicate.highlighted);
             [liveKeeper, liveDuplicate] = await Promise.all([
               chrome.tabs.get(tabToKeep.id), chrome.tabs.get(duplicateTab.id)
             ]);
-            if (!liveKeeper.active || liveDuplicate.active) continue;
-          }
+            if (!isCurrent(tabToKeep.id)) return;
+            if (!isCurrent(duplicateTab.id)) continue;
+            const finalKeeperUrl = this._refreshTabCacheFromLiveTab(liveKeeper);
+            const finalDuplicateUrl = this._refreshTabCacheFromLiveTab(liveDuplicate);
+            const removalStateIsSafe =
+              liveKeeper.windowId === currentTab.windowId &&
+              liveDuplicate.windowId === currentTab.windowId &&
+              finalKeeperUrl?.href === parsedUrl.href &&
+              finalDuplicateUrl?.href === parsedUrl.href &&
+              !this._hasPendingTabNavigation(liveKeeper) &&
+              !this._hasPendingTabNavigation(liveDuplicate) &&
+              Boolean(liveKeeper.pinned) === Boolean(tabToKeep.pinned) &&
+              Boolean(liveDuplicate.pinned) === Boolean(duplicateTab.pinned) &&
+              liveDuplicate.active === false &&
+              Boolean(liveDuplicate.highlighted) === expectedHighlighted &&
+              hasSameLayout(liveDuplicate) &&
+              !wasAccessed(liveDuplicate);
+            if (!removalStateIsSafe) continue;
 
-          // Groups and Split View do not preserve duplicates, but changes made
-          // while a deletion is being prepared still invalidate that snapshot.
-          const expectedHighlighted = Boolean(liveDuplicate.highlighted);
-          [liveKeeper, liveDuplicate] = await Promise.all([
-            chrome.tabs.get(tabToKeep.id), chrome.tabs.get(duplicateTab.id)
-          ]);
-          const finalKeeperUrl = this._refreshTabCacheFromLiveTab(liveKeeper);
-          const finalDuplicateUrl = this._refreshTabCacheFromLiveTab(liveDuplicate);
-          const removalStateIsSafe =
-            liveKeeper.windowId === currentTab.windowId &&
-            liveDuplicate.windowId === currentTab.windowId &&
-            finalKeeperUrl?.href === parsedUrl.href &&
-            finalDuplicateUrl?.href === parsedUrl.href &&
-            !this._hasPendingTabNavigation(liveKeeper) &&
-            !this._hasPendingTabNavigation(liveDuplicate) &&
-            Boolean(liveKeeper.pinned) === Boolean(tabToKeep.pinned) &&
-            Boolean(liveDuplicate.pinned) === Boolean(duplicateTab.pinned) &&
-            liveDuplicate.active === false &&
-            Boolean(liveDuplicate.highlighted) === expectedHighlighted &&
-            hasSameLayout(liveDuplicate) &&
-            !wasAccessed(liveDuplicate);
-          if (!removalStateIsSafe) continue;
-
-          // Recheck pending ownership after all awaited live-state reads. A
-          // timed-out operation may have started in another URL queue.
-          if (this.pendingDuplicateRemovals.has(liveKeeper.id)) return;
-          if (this.pendingDuplicateRemovals.has(liveDuplicate.id)) continue;
-          let closeTimeout;
-          const removedId = liveDuplicate.id;
-          const keptId = liveKeeper.id;
-          const removal = Promise.resolve().then(() => chrome.tabs.remove(removedId))
-            .then(async () => {
-              this._removeUrlFromCache(removedId);
-              this._forgetTabCreationOrder(removedId);
-              // Only a successful Chrome response confirms a duplicate close,
-              // including a response delivered after the wait budget expired.
-              try {
-                await chrome.runtime.sendMessage({
-                  action: DUPLICATE_TAB_REMOVED_ACTION,
-                  tabId: removedId, keptTabId: keptId,
-                  windowId: currentTab.windowId, url: parsedUrl.href
-                });
-              } catch (_) {
-                // No extension page is required to be open during browsing.
-              }
-              return true;
-            }).finally(() => {
-              if (this.pendingDuplicateRemovals.get(removedId) === removal) {
-                this.pendingDuplicateRemovals.delete(removedId);
-              }
-            });
-          this.pendingDuplicateRemovals.set(removedId, removal);
-          try {
-            const removed = await Promise.race([
-              removal,
-              new Promise(resolve => {
-                closeTimeout = setTimeout(() => resolve(false), TAB_CLOSE_RESPONSE_TIMEOUT_MS);
-              })
-            ]);
-            // Keep the in-flight close tracked and continue with other duplicates.
-            if (!removed) {
-              void removal.catch(error => {
-                if (!this._isTabNotFoundError(error)) console.warn('LunaTools: 지연된 중복 탭 닫기 실패', error);
+            // Recheck pending ownership after all awaited live-state reads. A
+            // timed-out operation may have started in another URL queue.
+            if (this.pendingDuplicateRemovals.has(liveKeeper.id)) return;
+            if (this.pendingDuplicateRemovals.has(liveDuplicate.id)) continue;
+            let closeTimeout;
+            const removedId = liveDuplicate.id;
+            const keptId = liveKeeper.id;
+            const removal = Promise.resolve()
+              .then(async () => {
+                if (!isCurrent(keptId) || !isCurrent(removedId)) return false;
+                await chrome.tabs.remove(removedId);
+                this._removeUrlFromCache(removedId);
+                this._forgetTabCreationOrder(removedId);
+                // Only a successful Chrome response confirms a duplicate close,
+                // including a response delivered after the wait budget expired.
+                try {
+                  await chrome.runtime.sendMessage({
+                    action: DUPLICATE_TAB_REMOVED_ACTION,
+                    tabId: removedId, keptTabId: keptId,
+                    windowId: currentTab.windowId, url: parsedUrl.href
+                  });
+                } catch (_) {
+                  // No extension page is required to be open during browsing.
+                }
+                return true;
+              }).finally(() => {
+                if (this.pendingDuplicateRemovals.get(removedId) === removal) {
+                  this.pendingDuplicateRemovals.delete(removedId);
+                }
               });
-              continue;
-            }
-          } finally {
-            clearTimeout(closeTimeout);
-          }
-        } catch (error) {
-          // A failed get/update/remove never proves that either tab was closed.
-          // Reconcile both independently; a missing keeper must not evict the
-          // still-live duplicate from the cache or cause its deletion.
-          let keeperStillExists = false;
-          for (const tabId of [tabToKeep.id, duplicateTab.id]) {
+            this.pendingDuplicateRemovals.set(removedId, removal);
             try {
-              const tab = await chrome.tabs.get(tabId);
-              this._refreshTabCacheFromLiveTab(tab);
-              if (tabId === tabToKeep.id) keeperStillExists = true;
-            } catch (readError) {
-              if (this._isTabNotFoundError(readError)) {
-                this._removeUrlFromCache(tabId);
-                this._forgetTabCreationOrder(tabId);
+              const removed = await Promise.race([
+                removal,
+                new Promise(resolve => {
+                  closeTimeout = setTimeout(() => resolve(false), TAB_CLOSE_RESPONSE_TIMEOUT_MS);
+                })
+              ]);
+              // Keep the in-flight close tracked and continue with other duplicates.
+              if (!removed) {
+                void removal.catch(error => {
+                  if (!this._isTabNotFoundError(error)) console.warn('LunaTools: 지연된 중복 탭 닫기 실패', error);
+                });
+                continue;
+              }
+            } finally {
+              clearTimeout(closeTimeout);
+            }
+          } catch (error) {
+            // A failed get/update/remove never proves that either tab was closed.
+            // Reconcile both independently; a missing keeper must not evict the
+            // still-live duplicate from the cache or cause its deletion.
+            let keeperStillExists = false;
+            for (const tabId of [tabToKeep.id, duplicateTab.id]) {
+              if (!isCurrent(tabId)) continue;
+              try {
+                const tab = await chrome.tabs.get(tabId);
+                if (!isCurrent(tabId)) continue;
+                this._refreshTabCacheFromLiveTab(tab);
+                if (tabId === tabToKeep.id) keeperStillExists = true;
+              } catch (readError) {
+                if (isCurrent(tabId) && this._isTabNotFoundError(readError)) {
+                  this._removeUrlFromCache(tabId);
+                  this._forgetTabCreationOrder(tabId);
+                }
               }
             }
+            if (!this._isTabNotFoundError(error)) {
+              console.warn('LunaTools: 중복 탭 정리 실패', error);
+            }
+            if (!keeperStillExists) return;
           }
-          if (!this._isTabNotFoundError(error)) {
-            console.warn('LunaTools: 중복 탭 정리 실패', error);
-          }
-          if (!keeperStillExists) return;
         }
+      } finally {
+        for (const [id, scope] of scopes) endLifecycleRead(id, scope);
       }
     });
   }
@@ -2183,6 +2263,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 });
 
 chrome.tabs.onCreated.addListener(async (tab) => {
+  recordBadgeTabChange(tab?.id, true);
   void updateTabCountBadge();
   if (!tabManager._isValidTabForProcessing(tab)) return;
   tabManager._recordTabCreated(tab.id);
@@ -2222,9 +2303,7 @@ function isKnownUniqueCompletion(tabId, changeInfo, tab) {
       tabManager.pendingDuplicateRemovals.has(tabId) ||
       tabManager._hasPendingTabNavigation(tab)) return false;
   const cached = tabManager.urlCache.get(tabId);
-  // A completed internal new tab with no cached web URL has no index
-  // to clear. A later URL event still takes the normal live-read path.
-  if (!cached) return tab.url === NEW_TAB_URL;
+  if (!cached) return false;
   if (cached.windowId !== tab.windowId || cached.url.href !== tab.url) return false;
   const bucket = tabManager.reverseUrlLookup.get(cached.url.href);
   if (!bucket || (bucket instanceof Map ? bucket.get(tabId) : bucket) !== cached) return false;
@@ -2241,8 +2320,29 @@ function isKnownUniqueCompletion(tabId, changeInfo, tab) {
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   // Title, favicon, sound and other unrelated updates need no Promise.
-  if (!changeInfo.url && changeInfo.status !== 'complete') return;
+  if (!changeInfo.url && changeInfo.status !== 'complete' &&
+      (changeInfo.status !== 'loading' || !lifecycleReads.size ||
+       !lifecycleReads.has(tabId) || tab?.id !== tabId || !tabManager._hasPendingTabNavigation(tab))) return;
+  // A settled internal page cannot contribute a web URL. Defer the
+  // cold index scan to the first relevant event. Never skip a transition
+  // that must clear an old URL or supersede a pending read.
+  if ((tab?.url === NEW_TAB_URL || tab?.url === 'about:blank') &&
+      tab.id === tabId && (!changeInfo.url || changeInfo.url === tab.url) &&
+      (changeInfo.status !== 'complete' || tab.status === 'complete') &&
+      !tabManager._hasPendingTabNavigation(tab) && !tabManager.urlCache.has(tabId) &&
+      !tabCacheInitializationPromise && !tabManager.pendingCacheReads &&
+      !pendingTabUpdateTokens.has(tabId) && !lifecycleReads.has(tabId) &&
+      !tabManager.pendingDuplicateNavigation.has(tabId) &&
+      !tabManager.pendingDuplicateRemovals.has(tabId)) return;
   if (isKnownUniqueCompletion(tabId, changeInfo, tab)) return;
+  // Supersede stale reads before a queued close can act on the old
+  // destination. A repeated notification of the same committed URL must
+  // leave the existing queue's choice of survivor intact.
+  if (lifecycleReads.size && lifecycleReads.has(tabId) &&
+      (tabManager._hasPendingTabNavigation(tab) ||
+       (changeInfo.url && changeInfo.url !== tabManager.urlCache.get(tabId)?.url.href))) {
+    lifecycleReads.delete(tabId);
+  }
   return processTabUpdate(tabId, changeInfo);
 });
 
@@ -2287,6 +2387,9 @@ async function processTabUpdate(tabId, changeInfo) {
 
 if (chrome.tabs.onReplaced) {
   chrome.tabs.onReplaced.addListener(async (addedTabId, removedTabId) => {
+    recordBadgeTabChange(removedTabId, false);
+    recordBadgeTabChange(addedTabId, true);
+    void updateTabCountBadge();
     invalidateTabReads(removedTabId);
     tabManager._transferTabCreationOrder(removedTabId, addedTabId);
     const scope = beginLifecycleRead(addedTabId);
@@ -2309,6 +2412,7 @@ if (chrome.tabs.onReplaced) {
 }
 
 chrome.tabs.onRemoved.addListener((tabId, removeInfo) => {
+  recordBadgeTabChange(tabId, false);
   invalidateTabReads(tabId);
   void updateTabCountBadge();
   tabManager.handleTabRemoved(tabId, removeInfo);

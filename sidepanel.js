@@ -871,6 +871,14 @@ document.addEventListener('DOMContentLoaded', function() {
                 // Reuse one collator and yield during a stable merge sort.
                 // Per-comparison localeCompare options and one synchronous
                 // full sort can otherwise block this panel for many seconds.
+                // Native stable sort avoids allocating a second array and
+                // walking merge passes for ordinary short URL lists. Keep the
+                // sliced merge path for large counts or very long input.
+                if (runLength !== urls.length && urls.length <= 512 && snapshot.urls.length <= 262144) {
+                    urls.sort(compare);
+                    runLength = urls.length;
+                    descending = false;
+                }
                 let operations = 0;
                 let lastYieldAt = performance.now();
                 if (descending) {
@@ -2195,10 +2203,18 @@ document.addEventListener('DOMContentLoaded', function() {
             updateCurrentListIndicator();
         };
 
-        const getSavedListData = async () => {
+        // Only a superseded dropdown refresh can skip work. Exports,
+        // editor reads and mutations always read the committed snapshot.
+        const isStaleListRefresh = generation =>
+            generation !== undefined && generation !== savedListLoadGeneration;
+
+        const getSavedListData = async (generation) => {
             try {
+                if (isStaleListRefresh(generation)) return null;
                 await assertLocalRestoreSettled(CONFIG.URL_LISTS_KEY);
+                if (isStaleListRefresh(generation)) return null;
                 const data = await chrome.storage.local.get(CONFIG.URL_LISTS_KEY);
+                if (isStaleListRefresh(generation)) return null;
                 const rawLists = data[CONFIG.URL_LISTS_KEY];
                 return { lists: parseStoredListMap(rawLists), rawLists };
             } catch (e) {
@@ -2251,9 +2267,12 @@ document.addEventListener('DOMContentLoaded', function() {
             return { saved: false, unavailable: true, lists: null };
         });
 
-        const readSavedListsAfterPendingOperations = async () => {
+        const readSavedListsAfterPendingOperations = async (generation) => {
             try {
-                const data = await enqueueSavedListMutation(() => runWithLocalDataStorageLock(getSavedListData, { requireLock: true }));
+                const data = await enqueueSavedListMutation(() => {
+                    if (isStaleListRefresh(generation)) return null;
+                    return runWithLocalDataStorageLock(() => getSavedListData(generation), { requireLock: true });
+                });
                 return data?.lists ?? null;
             } catch (error) {
                 Toast.show(error.message || '저장된 목록을 확인할 수 없습니다.', 'error', 5000);
@@ -2331,7 +2350,7 @@ document.addEventListener('DOMContentLoaded', function() {
 
         const loadSavedLists = async () => {
             const loadGeneration = ++savedListLoadGeneration;
-            const lists = await readSavedListsAfterPendingOperations();
+            const lists = await readSavedListsAfterPendingOperations(loadGeneration);
             if (!lists || loadGeneration !== savedListLoadGeneration) return false;
             const listNames = Object.keys(lists);
             const currentSelectionInDropdown = UI.savedListsDropdown ? UI.savedListsDropdown.value : '';
@@ -4025,18 +4044,27 @@ document.addEventListener('DOMContentLoaded', function() {
 
             if(UI.urlInput) {
                 UI.urlInput.addEventListener('keydown', handleUrlInputKeydown);
-                UI.urlInput.addEventListener('input', () => {
+                let pendingPasteRefresh = null;
+                const markUrlInputChanged = () => {
+                    if (pendingPasteRefresh !== null) {
+                        clearTimeout(pendingPasteRefresh);
+                        pendingPasteRefresh = null;
+                    }
                     state.isDirty = true;
                     if (!state.loadedListName) state.originalLoadedListUrls = null;
                     updateButtonState();
                     if (state.currentView === 'input') scheduleSetCardHeight();
-                });
+                };
+                UI.urlInput.addEventListener('input', markUrlInputChanged);
                 UI.urlInput.addEventListener('paste', () => {
-                    setTimeout(() => {
-                        state.isDirty = true;
-                        if (!state.loadedListName) state.originalLoadedListUrls = null;
-                        updateButtonState();
-                        if (state.currentView === 'input') scheduleSetCardHeight();
+                    // Normal pastes dispatch input before this fallback runs.
+                    // Do not mark a replacement editor or a new run as dirty.
+                    if (pendingPasteRefresh !== null) clearTimeout(pendingPasteRefresh);
+                    const generation = listEditorGeneration;
+                    const runId = state.currentRunId;
+                    pendingPasteRefresh = setTimeout(() => {
+                        pendingPasteRefresh = null;
+                        if (generation === listEditorGeneration && runId === state.currentRunId) markUrlInputChanged();
                     }, 0);
                 });
             }
@@ -4494,9 +4522,9 @@ document.addEventListener('DOMContentLoaded', function() {
         );
       };
 
-      const normalizeSessionGroupInfo = (value) => {
+      const normalizeSessionGroupInfo = (value, options) => {
         if (value === null || value === undefined) return null;
-        if (!isValidSessionGroupInfo(value)) return null;
+        if (!isValidSessionGroupInfo(value, options)) return null;
 
         const normalized = {};
         if (hasOwn(value, 'title') && typeof value.title === 'string') {
@@ -4902,6 +4930,7 @@ document.addEventListener('DOMContentLoaded', function() {
           await runWithLocalDataStorageLock(async () => {
             if (generation !== sessionRefreshGeneration) return;
             await assertSessionRestoreSettled();
+            if (generation !== sessionRefreshGeneration) return;
             const stored = await storage.get(CONSTANTS.STORAGE_KEYS.SESSIONS, []);
             if (generation !== sessionRefreshGeneration) return;
             const inspected = inspectStoredSessions(stored);
@@ -5010,7 +5039,7 @@ document.addEventListener('DOMContentLoaded', function() {
           sessionSearchResults.set(allSessions, { term: searchTerm, result });
           return result;
         }
-        const unfiltered = searchTerm && allSessions.length > limit
+        const unfiltered = searchTerm
           ? (previous?.term === '' ? previous.result : previous?.unfiltered) : undefined;
         const refinesPrevious = previous && searchTerm.includes(previous.term);
 
@@ -5024,9 +5053,15 @@ document.addEventListener('DOMContentLoaded', function() {
           return false;
         };
 
-        if (refinesPrevious && previous.result.matchCount <= limit) {
+        // When a complete unfiltered list is already ordered, unrelated
+        // queries (including backspace and replacement) also need no heap
+        // or repeated timestamp parsing. Never use a truncated list here.
+        const orderedSource = refinesPrevious && previous.result.matchCount <= limit
+          ? previous.result : unfiltered?.matchCount === allSessions.length &&
+            unfiltered.matchCount <= limit ? unfiltered : null;
+        if (orderedSource) {
           // Filtering preserves pin/date/storage order, even for equal dates.
-          const sessions = previous.result.sessions.filter(matchesSearch);
+          const sessions = orderedSource.sessions.filter(matchesSearch);
           const result = { sessions, matchCount: sessions.length };
           sessionSearchResults.set(allSessions, { term: searchTerm, result, unfiltered });
           return result;
@@ -5317,10 +5352,11 @@ document.addEventListener('DOMContentLoaded', function() {
           // The snapshot consumes only the effective URL. Re-check both URLs
           // inside the separate restore and removal safeguards as before.
           const validTabEntries = [];
-          const groupedTabs = [];
+          const groups = new Map();
           const groupedWindows = new Set();
           const validation = { validHost: null };
           let splitViewTabCount = 0;
+          let invalidGroupWindow = false;
           for (const tab of tabs) {
             const pending = typeof tab.pendingUrl === 'string' ? tab.pendingUrl.trim() : '';
             const normalizedUrl = normalizeSessionUrl(pending || tab.url, validation);
@@ -5333,66 +5369,66 @@ document.addEventListener('DOMContentLoaded', function() {
               }
               continue;
             }
-            validTabEntries.push({ tab, normalizedUrl });
-            if (getSessionTabSplitViewId(tab) >= 0) splitViewTabCount++;
+            let group = null;
             if (grouped) {
-              groupedTabs.push(tab);
+              // Share work only inside this snapshot. A group ID is scoped
+              // to its window and every member must have complete metadata.
+              const key = `${tab.windowId}:${tab.groupId}`;
+              group = groups.get(key);
+              if (!group) {
+                group = { captured: null, info: null, shared: false };
+                groups.set(key, group);
+              }
               if (Number.isInteger(tab.windowId)) groupedWindows.add(tab.windowId);
+              else invalidGroupWindow = true;
             }
+            const splitViewId = getSessionTabSplitViewId(tab);
+            validTabEntries.push({ tab, normalizedUrl, group, splitViewId });
+            if (splitViewId >= 0) splitViewTabCount++;
           }
           const skippedTabCount = tabs.length - validTabEntries.length;
-          const groupedWindowIds = [...groupedWindows];
-          if (groupedTabs.length > 0 && typeof chrome.tabGroups?.query !== 'function') {
-            showToast(CONSTANTS.MESSAGES.SESSION_TAB_GROUP_CAPTURE_FAILED);
-            return { tabs: [], closingCandidates: [], captureFailed: true };
+          let sharedGroupCount = 0;
+          if (groups.size) {
+            const failedGroupCapture = () => {
+              showToast(CONSTANTS.MESSAGES.SESSION_TAB_GROUP_CAPTURE_FAILED);
+              return { tabs: [], closingCandidates: [], captureFailed: true };
+            };
+            if (invalidGroupWindow || typeof chrome.tabGroups?.query !== 'function') return failedGroupCapture();
+            const results = await Promise.allSettled(
+              Array.from(groupedWindows, windowId => chrome.tabGroups.query({ windowId }))
+            );
+            for (const result of results) {
+              if (result.status === 'rejected') return failedGroupCapture();
+              if (!Array.isArray(result.value)) continue;
+              for (const captured of result.value) {
+                if (!Number.isInteger(captured.id) || !Number.isInteger(captured.windowId)) continue;
+                const group = groups.get(`${captured.windowId}:${captured.id}`);
+                if (group) group.captured = captured;
+              }
+            }
+            for (const group of groups.values()) {
+              group.info = normalizeSessionGroupInfo(group.captured, { requireComplete: true });
+              if (!group.info) return failedGroupCapture();
+              group.shared = group.captured.shared === true;
+              if (group.shared) sharedGroupCount++;
+            }
           }
-
-          const tabGroupResults = await Promise.allSettled(
-            groupedWindowIds.map(windowId => chrome.tabGroups.query({ windowId }))
-          );
-          const allTabGroups = tabGroupResults
-            .filter(result => result.status === 'fulfilled' && Array.isArray(result.value))
-            .flatMap(result => result.value);
-          const capturedGroupsByKey = new Map(
-            allTabGroups
-              .filter(group => Number.isInteger(group.id) && Number.isInteger(group.windowId))
-              .map(group => [`${group.windowId}:${group.id}`, group])
-          );
-          const groupCaptureIncomplete =
-            tabGroupResults.some(result => result.status === 'rejected') ||
-            groupedTabs.some(tab => {
-              if (!Number.isInteger(tab.windowId)) return true;
-              const capturedGroup = capturedGroupsByKey.get(`${tab.windowId}:${tab.groupId}`);
-              return !isValidSessionGroupInfo(capturedGroup, { requireComplete: true });
-            });
-          if (groupCaptureIncomplete) {
-            showToast(CONSTANTS.MESSAGES.SESSION_TAB_GROUP_CAPTURE_FAILED);
-            return { tabs: [], closingCandidates: [], captureFailed: true };
-          }
-
-          const sharedGroupCount = new Set(groupedTabs
-            .filter(tab => capturedGroupsByKey.get(`${tab.windowId}:${tab.groupId}`)?.shared === true)
-            .map(tab => `${tab.windowId}:${tab.groupId}`)).size;
 
           return {
-            tabs: validTabEntries.map(({ tab, normalizedUrl }) => ({
+            tabs: validTabEntries.map(({ tab, normalizedUrl, group }) => ({
               url: normalizedUrl,
               title: typeof tab.title === 'string' ? tab.title : '',
               pinned: Boolean(tab.pinned),
               incognito: tab.incognito === true,
               groupId: Number.isInteger(tab.groupId) ? tab.groupId : -1,
-              groupInfo: Number.isInteger(tab.groupId) && tab.groupId > -1
-                ? normalizeSessionGroupInfo(
-                    capturedGroupsByKey.get(`${tab.windowId}:${tab.groupId}`) || null
-                  )
-                : null,
+              groupInfo: group ? { ...group.info } : null,
               windowId: Number.isInteger(tab.windowId) ? tab.windowId : undefined
             })),
             closingCandidates: validTabEntries
               .filter(({ tab }) => Number.isInteger(tab.id) &&
                 Number.isInteger(tab.windowId) &&
                 Number.isInteger(tab.index))
-              .map(({ tab, normalizedUrl }) => ({
+              .map(({ tab, normalizedUrl, group, splitViewId }) => ({
                 id: tab.id,
                 windowId: tab.windowId,
                 index: tab.index,
@@ -5400,14 +5436,9 @@ document.addEventListener('DOMContentLoaded', function() {
                 active: Boolean(tab.active),
                 pinned: Boolean(tab.pinned),
                 groupId: Number.isInteger(tab.groupId) ? tab.groupId : -1,
-                groupShared: Number.isInteger(tab.groupId) && tab.groupId > -1 &&
-                  capturedGroupsByKey.get(`${tab.windowId}:${tab.groupId}`)?.shared === true,
-                splitViewId: getSessionTabSplitViewId(tab),
-                groupInfo: Number.isInteger(tab.groupId) && tab.groupId > -1
-                  ? normalizeSessionGroupInfo(
-                      capturedGroupsByKey.get(`${tab.windowId}:${tab.groupId}`) || null
-                    )
-                  : null,
+                groupShared: group?.shared === true,
+                splitViewId,
+                groupInfo: group ? { ...group.info } : null,
                 lastAccessed: Number.isFinite(tab.lastAccessed) ? tab.lastAccessed : null
               })),
             skippedTabCount,
