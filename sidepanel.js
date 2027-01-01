@@ -1091,9 +1091,21 @@ document.addEventListener('DOMContentLoaded', function() {
                 scan.pending = false;
                 return scan;
             }
+            // Keep only the completed LF-terminated lines of the last count.
+            // Editing the final line must be able to *remove* its old URL.
+            // A changed prefix, option change or unfinished scan starts fresh.
+            const prefix = previous?.removeDuplicates === removeDuplicates && !previous.pending
+                ? previous.prefix : null;
+            const reuse = prefix && text.length >= prefix.end &&
+                text.startsWith(previous.text.slice(0, prefix.end));
             const normalizeLine = createListUrlNormalizer();
-            const seenUrls = removeDuplicates ? new Set() : null;
+            const seenUrls = removeDuplicates ? (reuse ? prefix.seenUrls : new Set()) : null;
             let start = 0;
+            if (reuse) {
+                start = prefix.end;
+                scan.count = prefix.count;
+                scan.hasText = prefix.hasText;
+            }
             const processChunk = () => {
                 if (urlDisplayCountCache !== scan) return;
                 scan.timerId = null;
@@ -1101,13 +1113,19 @@ document.addEventListener('DOMContentLoaded', function() {
                 let lines = 0;
                 while (start <= text.length) {
                     const end = start === 0 ? firstBreak : text.indexOf('\n', start);
+                    if (end < 0) {
+                        // The private set transfers to the next scan. It never
+                        // includes the editable tail and holds at most 299 URLs.
+                        scan.prefix = { end: start, count: scan.count, hasText: scan.hasText, seenUrls };
+                    }
                     const trimmed = text.slice(start, end < 0 ? text.length : end).trim();
                     if (trimmed) {
                         scan.hasText = true;
                         const normalizedUrl = normalizeLine(trimmed);
                         if (normalizedUrl) {
-                            // Set.size already represents the exact distinct count.
-                            scan.count = seenUrls ? seenUrls.add(normalizedUrl).size : scan.count + 1;
+                            if (!seenUrls) scan.count++;
+                            else if (end >= 0) scan.count = seenUrls.add(normalizedUrl).size;
+                            else if (!seenUrls.has(normalizedUrl)) scan.count++;
                         }
                     }
 
@@ -4914,6 +4932,28 @@ document.addEventListener('DOMContentLoaded', function() {
         };
       };
 
+      // Copy/restore acts on the first valid occurrence of one ID. Other
+      // records can hide it only through the total tab cap. Count even bad
+      // and duplicate rows towards a conservative upper bound. If that cap
+      // could matter, defer to the full validator for the exact cutoff.
+      const findStoredSession = (value, id) => {
+        if (!Array.isArray(value)) return;
+        const { MAX_IMPORT_SESSIONS, MAX_IMPORT_TOTAL_TABS } = CONSTANTS.LIMITS;
+        const end = Math.min(value.length, MAX_IMPORT_SESSIONS);
+        let upperBound = 0;
+        for (let i = 0; i < end; i++) {
+          const session = value[i];
+          if (!Array.isArray(session?.tabs)) continue;
+          upperBound += session.tabs.length;
+          if (upperBound > MAX_IMPORT_TOTAL_TABS) {
+            return inspectStoredSessions(value).sessions.find(item => String(item.id) === id);
+          }
+          const key = session.id;
+          if ((typeof key === 'string' || typeof key === 'number') &&
+              String(key) === id && isValidSession(session)) return session;
+        }
+      };
+
       const parseSessionsForMutation = (value) => {
         const inspected = inspectStoredSessions(value);
         if (inspected.hasInvalidData) {
@@ -5339,7 +5379,7 @@ document.addEventListener('DOMContentLoaded', function() {
         }
       };
 
-      const getTabsSnapshot = async (scope) => {
+      const getTabsSnapshot = async (scope, includeClosingCandidates = false) => {
         try {
           // 세션과 URL 목록은 일반 브라우저 창만 대상으로 합니다. 필터가
           // 없으면 popup/app/devtools 창의 탭까지 저장·닫기 대상에 섞입니다.
@@ -5424,7 +5464,9 @@ document.addEventListener('DOMContentLoaded', function() {
               groupInfo: group ? { ...group.info } : null,
               windowId: Number.isInteger(tab.windowId) ? tab.windowId : undefined
             })),
-            closingCandidates: validTabEntries
+            // Ordinary save/update never closes tabs or uses a second copy
+            // of their layout, access times and group metadata.
+            closingCandidates: includeClosingCandidates ? validTabEntries
               .filter(({ tab }) => Number.isInteger(tab.id) &&
                 Number.isInteger(tab.windowId) &&
                 Number.isInteger(tab.index))
@@ -5440,7 +5482,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 splitViewId,
                 groupInfo: group ? { ...group.info } : null,
                 lastAccessed: Number.isFinite(tab.lastAccessed) ? tab.lastAccessed : null
-              })),
+              })) : [],
             skippedTabCount,
             splitViewTabCount,
             sharedGroupCount,
@@ -5523,10 +5565,9 @@ document.addEventListener('DOMContentLoaded', function() {
         }
       };
 
-      const restoreSessionTabs = async (session) => {
-        const normalizedTabs = Array.isArray(session?.tabs)
-          ? session.tabs.map(tab => normalizeSessionTab(tab))
-          : [];
+      // The caller passes its own normalized records, including any invalid
+      // slot. Never restore a filtered subset after confirming the count.
+      const restoreSessionTabs = async (normalizedTabs) => {
         const restoreWindowCount = normalizedTabs.some(tab => !tab) ? -1 : inspectSessionWindows(normalizedTabs);
         if (restoreWindowCount < 0) {
           throw new Error('세션 데이터의 탭·그룹 또는 창 정보가 올바르지 않습니다.');
@@ -6024,9 +6065,14 @@ document.addEventListener('DOMContentLoaded', function() {
         const normalizedBase = String(baseName ?? '').trim().slice(0, maxLength) ||
           `세션 ${formatDate(Date.now())}`.slice(0, maxLength);
 
-        const existingNames = usedNames instanceof Set
-          ? usedNames
-          : new Set(sessions.map(session => session.name));
+        // A single new name normally needs one comparison pass and no
+        // database-sized set. Keep the index for suffixes and bulk imports.
+        let existingNames = usedNames;
+        if (!(existingNames instanceof Set)) {
+          if (!sessions.some(session => session.name === normalizedBase)) return normalizedBase;
+          existingNames = new Set();
+          for (const session of sessions) existingNames.add(session.name);
+        }
         if (!existingNames.has(normalizedBase)) return normalizedBase;
 
         let counter = nextSuffixByBase?.get(normalizedBase) || 2;
@@ -6044,13 +6090,14 @@ document.addEventListener('DOMContentLoaded', function() {
       };
 
       const generateUniqueSessionId = (sessions, usedIds = null) => {
-        const existingIds = usedIds instanceof Set
-          ? usedIds
-          : new Set(sessions.map(session => String(session.id)));
-        let id;
-        do {
-          id = generateUniqueId();
-        } while (existingIds.has(String(id)));
+        let id = generateUniqueId();
+        let existingIds = usedIds;
+        if (!(existingIds instanceof Set)) {
+          if (!sessions.some(session => String(session.id) === id)) return id;
+          existingIds = new Set();
+          for (const session of sessions) existingIds.add(String(session.id));
+        }
+        while (existingIds.has(id)) id = generateUniqueId();
         return id;
       };
 
@@ -6132,7 +6179,7 @@ document.addEventListener('DOMContentLoaded', function() {
         } catch (error) {
           console.warn('LunaTools: 세션 정리를 시작한 탭을 확인하지 못했습니다.', error);
         }
-        const initialSnapshot = await getTabsSnapshot(CONSTANTS.SAVE_SCOPES.ALL_WINDOWS);
+        const initialSnapshot = await getTabsSnapshot(CONSTANTS.SAVE_SCOPES.ALL_WINDOWS, true);
         if (initialSnapshot.captureFailed) return;
         if (initialSnapshot.tabs.length === 0) {
           showToast(CONSTANTS.MESSAGES.NO_VALID_TABS_TO_SAVE);
@@ -6155,7 +6202,7 @@ document.addEventListener('DOMContentLoaded', function() {
 
           // Re-capture after confirmation, but never expand or change the
           // destructive target set without renewed user consent.
-          const snapshot = await getTabsSnapshot(CONSTANTS.SAVE_SCOPES.ALL_WINDOWS);
+          const snapshot = await getTabsSnapshot(CONSTANTS.SAVE_SCOPES.ALL_WINDOWS, true);
           if (snapshot.captureFailed) return;
           if (snapshot.tabs.length === 0) {
             showToast(CONSTANTS.MESSAGES.NO_VALID_TABS_TO_SAVE);
@@ -6356,7 +6403,8 @@ document.addEventListener('DOMContentLoaded', function() {
           showToast(CONSTANTS.MESSAGES.SESSION_NOT_FOUND);
           return;
         }
-        const validTabs = session.tabs.map(tab => normalizeSessionTab(tab)).filter(Boolean);
+        const normalizedTabs = session.tabs.map(tab => normalizeSessionTab(tab));
+        const validTabs = normalizedTabs.includes(null) ? normalizedTabs.filter(Boolean) : normalizedTabs;
         const validTabCount = validTabs.length;
         if (validTabCount === 0) {
           showToast(CONSTANTS.MESSAGES.NO_VALID_TABS_TO_SAVE);
@@ -6377,7 +6425,7 @@ document.addEventListener('DOMContentLoaded', function() {
         }
         showToast(CONSTANTS.MESSAGES.createSessionRestoreStartedMessage(session.name));
         try {
-          await restoreSessionTabs(session);
+          await restoreSessionTabs(normalizedTabs);
         } catch (restoreError) {
           console.error("Failed to restore session layout:", restoreError);
           showToast(`❌ 세션 복원 실패: ${escapeHtml(restoreError.message)}`, CONSTANTS.UI.TOAST_DURATION * 1.5);
@@ -6657,8 +6705,12 @@ document.addEventListener('DOMContentLoaded', function() {
               // Build indexes once for this additive batch. Repeatedly scanning
               // all sessions for every numeric suffix grows cubically when a
               // file contains many sessions with the same name.
-              const usedIds = new Set(sessions.map(session => String(session.id)));
-              const usedNames = new Set(sessions.map(session => session.name));
+              const usedIds = new Set();
+              const usedNames = new Set();
+              for (const session of sessions) {
+                usedIds.add(String(session.id));
+                usedNames.add(session.name);
+              }
               const nextSuffixByBase = new Map();
               for (const importedSession of valid) {
                 // Normalization already built private tab and group objects.
@@ -6716,7 +6768,7 @@ document.addEventListener('DOMContentLoaded', function() {
                   const committedSession = await runWithLocalDataStorageLock(async () => {
                     await assertSessionRestoreSettled();
                     const stored = await storage.get(CONSTANTS.STORAGE_KEYS.SESSIONS, []);
-                    const current = inspectStoredSessions(stored).sessions.find(s => String(s.id) === sessionId);
+                    const current = findStoredSession(stored, sessionId);
                     if (!selectedSession || !current || JSON.stringify(current) !== JSON.stringify(selectedSession)) {
                       throw new Error('세션이 변경되었습니다. 현재 목록을 확인한 뒤 다시 시도해주세요.');
                     }

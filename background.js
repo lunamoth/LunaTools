@@ -1276,8 +1276,10 @@ class TabManager {
       for (const unit of sortableUnits) unit.sortHost = unit.parsedUrl.hostname;
       const compareText = new Intl.Collator().compare;
       sortableUnits.sort((a, b) => {
-        const hostCompare = compareText(a.sortHost, b.sortHost);
-        if (hostCompare !== 0) return hostCompare;
+        if (a.sortHost !== b.sortHost) {
+          const hostCompare = compareText(a.sortHost, b.sortHost);
+          if (hostCompare !== 0) return hostCompare;
+        }
         a.sortPath ??= a.parsedUrl.pathname + a.parsedUrl.search + a.parsedUrl.hash;
         b.sortPath ??= b.parsedUrl.pathname + b.parsedUrl.search + b.parsedUrl.hash;
         return compareText(a.sortPath, b.sortPath) || a.originalOrder - b.originalOrder;
@@ -1308,7 +1310,12 @@ class TabManager {
           // Membership changes invalidate the plan for this group and the later slots.
           if (members.length !== expectedMembers.size ||
               members.some(tab => isSplitViewTab(tab) || !expectedMembers.has(tab.id))) return;
-          moved = await chrome.tabGroups.move(unit.id, { index: targetIndex });
+          // A prior move may already have placed this entire group. Only
+          // skip a move when the live query confirms every slot in order.
+          if (!members.every((tab, offset) => tab.windowId === windowId && tab.groupId === unit.id &&
+              tab.id === unit.memberIds[offset] && tab.index === targetIndex + offset)) {
+            moved = await chrome.tabGroups.move(unit.id, { index: targetIndex });
+          }
         } else if (typeof unit.id === 'number') {
           const liveTab = await getMovableTab(unit.id, windowId, false);
           if (!liveTab) return;
@@ -2292,13 +2299,15 @@ chrome.tabs.onCreated.addListener(async (tab) => {
   }
 });
 
-// A status-only completion for an already indexed, window-unique URL
-// cannot start duplicate cleanup. The event's Tab is sufficient for this
-// no-op only; changes, pending navigation, and uncertain state retain the
-// live tabs.get() path below. In particular, never use it to authorize a close.
+// A completed tab can repeat its committed URL after it has already been
+// indexed. The event may prove a no-op, never authorize a close. Keep live
+// reads on changes, pending navigation, and uncertain state.
 function isKnownUniqueCompletion(tabId, changeInfo, tab) {
-  if (!tabCacheInitialized || changeInfo.url || changeInfo.status !== 'complete' ||
+  if (!tabCacheInitialized || (changeInfo.status !== 'complete' &&
+      (changeInfo.status !== undefined || !changeInfo.url)) ||
       !tab || tab.id !== tabId || tab.status !== 'complete' ||
+      (changeInfo.url && (changeInfo.url !== tab.url || lifecycleReads.has(tabId) ||
+       tabCacheInitializationPromise || tabManager.pendingCacheReads)) ||
       pendingTabUpdateTokens.has(tabId) || tabManager.pendingDuplicateNavigation.has(tabId) ||
       tabManager.pendingDuplicateRemovals.has(tabId) ||
       tabManager._hasPendingTabNavigation(tab)) return false;
@@ -2326,7 +2335,9 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   // A settled internal page cannot contribute a web URL. Defer the
   // cold index scan to the first relevant event. Never skip a transition
   // that must clear an old URL or supersede a pending read.
-  if ((tab?.url === NEW_TAB_URL || tab?.url === 'about:blank') &&
+  if ((tab?.url === NEW_TAB_URL || tab?.url === 'about:blank' ||
+       (tabCacheInitialized && tab?.status === 'complete' && typeof tab.url === 'string' &&
+        (tab.url.startsWith('chrome://') || tab.url.startsWith('chrome-extension://')))) &&
       tab.id === tabId && (!changeInfo.url || changeInfo.url === tab.url) &&
       (changeInfo.status !== 'complete' || tab.status === 'complete') &&
       !tabManager._hasPendingTabNavigation(tab) && !tabManager.urlCache.has(tabId) &&

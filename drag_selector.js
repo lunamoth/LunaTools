@@ -337,7 +337,7 @@
                 return Boolean(name && (document.getElementById(name) || document.anchors?.namedItem(name)));
             }
 
-            #getLinkUrl(link) {
+            #getLinkUrl(link, selectionRect = null, selected = null) {
                 // HTML 앵커의 href는 문자열이지만 SVG 앵커는 SVGAnimatedString입니다.
                 // 두 경우 모두 같은 기준 주소로 해석해 링크 하나의 형식 차이가
                 // 페이지 전체의 드래그 선택을 중단시키지 않도록 합니다.
@@ -349,14 +349,20 @@
                 const resolvedHref = link.href;
                 const href = typeof resolvedHref === 'string' ? resolvedHref : rawHref;
                 if (!href.trim()) return null;
+                const nativeWebLink = link instanceof HTMLAnchorElement &&
+                    (href.startsWith('https://') || href.startsWith('http://'));
+                // Most anchors are outside the released rectangle. Test the
+                // live geometry before parsing their URL. An exact duplicate
+                // of an accepted native href needs neither operation.
+                if (selectionRect && nativeWebLink &&
+                    (selected.has(href) || !this.#hasVisibleLinkRect(link, selectionRect))) return null;
 
+                let url;
                 try {
                     // A native HTML anchor already serialized an absolute web
                     // URL. The base is unnecessary for this common case; SVG,
                     // unusual hrefs and relative inputs retain the original path.
-                    const url = link instanceof HTMLAnchorElement &&
-                        (href.startsWith('https://') || href.startsWith('http://'))
-                        ? new URL(href) : new URL(href, link.baseURI || document.baseURI);
+                    url = nativeWebLink ? new URL(href) : new URL(href, link.baseURI || document.baseURI);
                     const urlHref = url.href;
                     const hashIndex = urlHref.indexOf('#');
                     if (hashIndex >= 0) {
@@ -371,10 +377,16 @@
                             }
                         }
                     }
-                    return url;
                 } catch {
                     return null;
                 }
+                if (selectionRect) {
+                    if ((url.protocol !== 'http:' && url.protocol !== 'https:') ||
+                        url.username || url.password || !url.hostname ||
+                        url.href.length > DragSelector.CONFIG.LIMITS.MAX_URL_LENGTH || selected.has(url.href)) return null;
+                    if (!nativeWebLink && !this.#hasVisibleLinkRect(link, selectionRect)) return null;
+                }
+                return url;
             }
 
             #isLinkScanTaskUsable(task) {
@@ -476,7 +488,7 @@
                 const selected = new Set();
                 const queue = [task.body];
                 const { MAX_SCAN_SLICE_MS, MAX_SCAN_SLICE_ELEMENTS } = DragSelector.CONFIG.TIMING;
-                const { MAX_URLS_PER_ACTION, MAX_URL_LENGTH } = DragSelector.CONFIG.LIMITS;
+                const { MAX_URLS_PER_ACTION } = DragSelector.CONFIG.LIMITS;
                 let sliceStartedAt = performance.now();
                 let sliceElements = 0;
 
@@ -495,17 +507,13 @@
                         // Preserve native matching for HTML/SVG/XML and unusual casing.
                         if (element.localName.length === 1 && element.matches('a[href]')) {
                             if (!this.#isLinkScanTaskUsable(task)) return null;
-                            const url = this.#getLinkUrl(element);
-                            const href = url?.href;
-                            if (url && (url.protocol === 'http:' || url.protocol === 'https:') &&
-                                !url.username && !url.password && url.hostname &&
-                                href.length <= MAX_URL_LENGTH && !selected.has(href) &&
-                                this.#hasVisibleLinkRect(element, selectionRect)) {
+                            const url = this.#getLinkUrl(element, selectionRect, selected);
+                            if (url) {
                                 // Freeze the URL that actually passed hit testing.
                                 // A yielded scan may outlive an href/DOM mutation.
                                 // Re-reading element.href afterward can open a URL
                                 // that never belonged to the selected rectangle.
-                                selected.add(href);
+                                selected.add(url.href);
                                 if (selected.size > MAX_URLS_PER_ACTION) {
                                     task.rescanStoppedAtLimit = true;
                                     return selected;

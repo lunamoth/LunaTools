@@ -323,6 +323,7 @@ async function lunaToolsWriteTextToClipboard(text) {
     // Preserve fresh storage reads, but reuse deterministic URL parsing across SPA navigation.
     // Two bounded caches keep lock and block interpretation separate.
     const siteRuleParseCaches = [];
+    const domainMisses = [];
     let siteKeywordCache;
     // Callers normalize the rule exactly once; cache keys remain trimmed.
     function parseSiteRule(entry, allowPath = false) {
@@ -570,11 +571,47 @@ async function lunaToolsWriteTextToClipboard(text) {
       return true;
     }
 
+    function matchesSiteList(currentUrl, rules, comparison, blocked) {
+      if (!Array.isArray(rules) || !rules.length) return false;
+      const index = blocked ? 1 : 0;
+      const match = blocked ? matchesBlockedSiteRule : matchesLockedSiteRule;
+      let i = 0;
+      // A list of plain domains is independent of the path, port and query.
+      // Keep only a bounded negative result, checking every raw string from
+      // the fresh storage read. Mixed lists retain the general parser.
+      if (rules.length >= 8 && rules.length <= 512 && !siteRuleParseCaches[index]?.size) {
+        const saved = domainMisses[index];
+        if (saved && saved.hostname === comparison.hostname) {
+          while (i < rules.length && i < saved.rules.length && rules[i] === saved.rules[i]) i++;
+        }
+        if (saved && i === rules.length && i === saved.rules.length) return false;
+        for (; i < rules.length; i++) {
+          const raw = rules[i];
+          const domain = typeof raw === 'string' && lunaToolsPlainDomain(raw);
+          if (!domain) break;
+          if (lunaToolsMatchesDomain(comparison.hostname, domain)) return true;
+        }
+        if (i === rules.length) {
+          domainMisses[index] = { hostname: comparison.hostname, rules: rules.slice() };
+          return false;
+        }
+        domainMisses[index] = null;
+      }
+      for (; i < rules.length; i++) {
+        if (match(currentUrl, rules[i], comparison)) return true;
+      }
+      return false;
+    }
+
     return {
-      normalizeHostname, matchesLockedSiteRule, matchesBlockedSiteRule,
+      normalizeHostname, matchesSiteList,
       invalidate(changes) {
-        if (changes.lockedSites) siteRuleParseCaches[0]?.clear();
+        if (changes.lockedSites) {
+          domainMisses[0] = null;
+          siteRuleParseCaches[0]?.clear();
+        }
         if (changes.blockedSites) {
+          domainMisses[1] = null;
           siteRuleParseCaches[1]?.clear();
           siteKeywordCache?.clear();
         }
@@ -663,17 +700,17 @@ async function lunaToolsWriteTextToClipboard(text) {
           return false;
         }
         // Only share derived values within this exact URL and settings snapshot.
-        const { normalizeHostname, matchesLockedSiteRule, matchesBlockedSiteRule } =
+        const { normalizeHostname, matchesSiteList } =
           matchers ??= createSiteRuleMatchers();
         const currentUrl = new URL(checkedHref);
         const comparison = { hostname: normalizeHostname(currentUrl.hostname) };
-        if (Array.isArray(blockedSites) && blockedSites.some(rule => matchesBlockedSiteRule(currentUrl, rule, comparison))) {
+        if (matchesSiteList(currentUrl, blockedSites, comparison, true)) {
           setSiteLockEnabled(false);
           window.location.replace('about:blank');
           return true;
         }
 
-        const shouldLock = Array.isArray(lockedSites) && lockedSites.some(rule => matchesLockedSiteRule(currentUrl, rule, comparison));
+        const shouldLock = matchesSiteList(currentUrl, lockedSites, comparison, false);
         setSiteLockEnabled(shouldLock);
       } catch (e) {
         // 설정 조회가 실패했을 때 이전 검사에서 등록한 beforeunload 잠금이 남으면
@@ -1011,14 +1048,16 @@ async function lunaToolsWriteTextToClipboard(text) {
         };
         return throttled;
       },
+      safeNavigationHref(parsed) {
+        if (!KB_NAV_CONFIG.navigation.ALLOWED_PROTOCOLS.has(parsed.protocol) || !parsed.hostname) return null;
+        if (parsed.username || parsed.password) return null;
+        return parsed.href;
+      },
       normalizeNavigationUrl(candidateUrl, baseUrl = window.location.href) {
         if (!candidateUrl) return null;
 
         try {
-          const parsed = new URL(String(candidateUrl), baseUrl);
-          if (!KB_NAV_CONFIG.navigation.ALLOWED_PROTOCOLS.has(parsed.protocol) || !parsed.hostname) return null;
-          if (parsed.username || parsed.password) return null;
-          return parsed.href;
+          return this.safeNavigationHref(new URL(String(candidateUrl), baseUrl));
         } catch (_) {
           return null;
         }
@@ -1208,19 +1247,21 @@ async function lunaToolsWriteTextToClipboard(text) {
 
           // Preserve unrelated fields exactly, including a bare flag, %20 and
           // repeated filters. Replace the selected key once, as searchParams.set did.
-          const fields = [];
+          const fields = parsedUrl.search.slice(1).split('&');
+          let written = 0;
           let replaced = false;
-          for (const field of parsedUrl.search.slice(1).split('&')) {
+          for (const field of fields) {
             const separator = field.indexOf('=');
             const rawKey = separator === -1 ? field : field.slice(0, separator);
             const key = rawKey.includes('%') ? new URLSearchParams('?' + rawKey).keys().next().value : rawKey;
             if (key !== queryKey) {
-              fields.push(field);
+              fields[written++] = field;
             } else if (!replaced) {
-              fields.push(rawKey + '=' + String(newPage).padStart(pageWidth, '0'));
+              fields[written++] = rawKey + '=' + String(newPage).padStart(pageWidth, '0');
               replaced = true;
             }
           }
+          fields.length = written;
           parsedUrl.search = '?' + fields.join('&');
           return parsedUrl.href;
         }
@@ -1335,8 +1376,7 @@ async function lunaToolsWriteTextToClipboard(text) {
         const currentUrl = window.location.href;
 
         // SPA가 class/style만 바꿔 링크를 교체해도 현재 DOM 기준으로 찾는다.
-        const targetUrl = this._determineTargetUrl(currentUrl, direction);
-        const safeTargetUrl = KB_NAV_Utils.normalizeNavigationUrl(targetUrl);
+        const safeTargetUrl = this._determineTargetUrl(currentUrl, direction);
         if (!safeTargetUrl || safeTargetUrl === currentUrl) return;
 
         event.preventDefault();
@@ -1357,8 +1397,7 @@ async function lunaToolsWriteTextToClipboard(text) {
         if (currentUrl !== sourceUrl) return;
         // The SPA can replace or hide rel=next/prev between keydown and
         // this debounced callback. Re-read the current link.
-        const targetUrl = this._determineTargetUrl(currentUrl, direction);
-        const safeTargetUrl = KB_NAV_Utils.normalizeNavigationUrl(targetUrl);
+        const safeTargetUrl = this._determineTargetUrl(currentUrl, direction);
         if (safeTargetUrl && safeTargetUrl !== currentUrl) {
           this.isNavigating = true;
           try {
@@ -1382,7 +1421,9 @@ async function lunaToolsWriteTextToClipboard(text) {
         const urlPatternInfo = this.urlPageFinder.findPagePattern(currentUrl, parsedUrl);
         if (urlPatternInfo) {
           const targetUrl = this.urlPageFinder.generateNewUrl(currentUrl, urlPatternInfo, direction, parsedUrl);
-          if (targetUrl !== currentUrl) return targetUrl;
+          // Generation mutates this decision's private URL. Validate it
+          // directly. The rel-link path already resolves and validates its URL.
+          if (targetUrl !== currentUrl) return KB_NAV_Utils.safeNavigationHref(parsedUrl);
         }
         return this.domLinkFinder.findNavigationLink(direction);
       }

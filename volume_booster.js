@@ -966,16 +966,27 @@
             return instance.#toggleActivation.bind(instance);
         }
 
+        // Counters, subtitles and live chat often replace a single text
+        // node. It cannot contain a media element or a shadow host. Never
+        // walk a large removal list just to decide if it needs cleanup.
+        #mayRemoveSubtree(removed, largeBatch) {
+            return removed.length > 0 &&
+                (largeBatch || removed.length > 1 || removed[0].nodeType !== Node.TEXT_NODE);
+        }
+
         #setupDOMObserver() {
             if (this.#domObserver) return;
 
             this.#domObserver = new MutationObserver((mutationsList) => {
+                // Keep the early exit on long batches rather than checking
+                // every text mutation just to avoid one cleanup pass.
+                const largeBatch = mutationsList.length > 16;
                 // With the booster fully off and no detached route to restore,
                 // additions and src changes require no node or selector checks.
                 // Removals still inspect the final connectivity of routed media.
                 if (!this.#requestedActivation && !this.#isActivated && !this.#audioProcessor.hasDetachedMedia()) {
                     for (const mutation of mutationsList) {
-                        if (mutation.type !== 'childList' || !mutation.removedNodes.length) continue;
+                        if (mutation.type !== 'childList' || !this.#mayRemoveSubtree(mutation.removedNodes, largeBatch)) continue;
                         this.#audioProcessor.cleanupRemovedNodes();
                         this.#stopUnusedDOMObserver();
                         this.#pruneDetachedMutationRoots();
@@ -984,6 +995,7 @@
                     return;
                 }
                 let hasRemovedNodes = false;
+                let mayRemoveSubtree = false;
                 let hasAddedNodes = false;
                 let hasScanCandidate = false;
                 const shouldScan = this.#requestedActivation;
@@ -1006,9 +1018,12 @@
                                 }
                             }
                         }
-                        if (mutation.removedNodes.length) hasRemovedNodes = true;
+                        if (!mayRemoveSubtree && mutation.removedNodes.length) {
+                            hasRemovedNodes = true;
+                            mayRemoveSubtree = this.#mayRemoveSubtree(mutation.removedNodes, largeBatch);
+                        }
                     }
-                    if (hasAddedNodes && hasRemovedNodes &&
+                    if (hasAddedNodes && mayRemoveSubtree &&
                         (!shouldScan || (hasScanCandidate && this.#needsFullDocumentScan))) break;
                 }
 
@@ -1024,7 +1039,7 @@
                         if (this.#isActivated) this.#uiController.restoreAfterHostReplacement();
                     });
                 }
-                if (hasRemovedNodes) {
+                if (mayRemoveSubtree || (hasRemovedNodes && this.#audioProcessor.hasDetachedMedia())) {
                     this.#audioProcessor.cleanupRemovedNodes();
                     if (!this.#requestedActivation && !this.#isActivated) this.#stopUnusedDOMObserver();
                     this.#pruneDetachedMutationRoots();
