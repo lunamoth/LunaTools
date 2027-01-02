@@ -30,9 +30,7 @@ function lunaToolsIsProtectedInputEvent(event, { includeControls = false, includ
     visited.add(element);
     if (element.isContentEditable) return true;
     if (allowNonEditableControls) {
-      if (element.matches('input') &&
-          !element.matches('input[type="button"], input[type="submit"], input[type="reset"], input[type="range"]')) return true;
-      if (element.matches('textarea, select, .CodeMirror, .codemirror, .monaco-editor, .ace_editor')) return true;
+      if (element.matches('input:not([type="button"], [type="submit"], [type="reset"], [type="range"]), textarea, select, .CodeMirror, .codemirror, .monaco-editor, .ace_editor')) return true;
     } else if (element.matches('input, textarea, select, .CodeMirror, .codemirror, .monaco-editor, .ace_editor')) {
       return true;
     }

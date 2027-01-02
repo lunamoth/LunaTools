@@ -4658,9 +4658,14 @@ document.addEventListener('DOMContentLoaded', function() {
         const rawPendingUrl = typeof tab?.pendingUrl === 'string' ? tab.pendingUrl.trim() : '';
         const hasPendingUrl = rawPendingUrl.length > 0;
 
+        const committedUrl = normalizeSessionUrl(rawCommittedUrl);
         return {
-          committedUrl: normalizeSessionUrl(rawCommittedUrl),
-          pendingUrl: hasPendingUrl ? normalizeSessionUrl(rawPendingUrl) : null,
+          committedUrl,
+          // Identical raw strings have identical validation results, including
+          // null for an invalid address. Never reuse for a different URL.
+          pendingUrl: hasPendingUrl
+            ? (rawPendingUrl === rawCommittedUrl ? committedUrl : normalizeSessionUrl(rawPendingUrl))
+            : null,
           hasPendingUrl
         };
       };
@@ -5004,8 +5009,14 @@ document.addEventListener('DOMContentLoaded', function() {
         sessions.some(s => String(s.id) !== String(excludeId) && s.name === name);
       const generateUniqueId = () => `${Date.now()}-${Math.random().toString(36).substring(2, 11)}`;
 
-      const findSessionById = (id) => allSessions.find(s => String(s.id) === String(id));
-      const findSessionIndexById = (id) => allSessions.findIndex(s => String(s.id) === String(id));
+      const findSessionById = (id) => {
+        const key = String(id);
+        return allSessions.find(s => String(s.id) === key);
+      };
+      const findSessionIndexById = (id) => {
+        const key = String(id);
+        return allSessions.findIndex(s => String(s.id) === key);
+      };
       const findSessionDataOrShowError = (id) => {
         const index = findSessionIndexById(id);
         if (index === -1) {
@@ -6657,8 +6668,14 @@ document.addEventListener('DOMContentLoaded', function() {
             throw new Error(CONSTANTS.MESSAGES.IMPORT_TOO_MANY_TABS_IN_SESSION(CONSTANTS.LIMITS.MAX_TABS_PER_IMPORTED_SESSION));
           }
 
-          const tabs = session.tabs.map(tab => normalizeSessionTab(tab, urlCache));
-          if (tabs.some(tab => !tab)) throw new Error('Invalid format');
+          const tabs = new Array(session.tabs.length);
+          // Stop at the first invalid record rather than normalizing and
+          // allocating every later tab only to reject the entire import.
+          for (let index = 0; index < session.tabs.length; index++) {
+            const tab = normalizeSessionTab(session.tabs[index], urlCache);
+            if (!tab) throw new Error('Invalid format');
+            tabs[index] = tab;
+          }
           const windowCount = inspectSessionWindows(tabs);
           if (windowCount < 0) throw new Error('Invalid format');
           if (windowCount > CONSTANTS.LIMITS.MAX_RESTORE_WINDOWS) {

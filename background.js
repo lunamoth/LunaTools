@@ -353,16 +353,21 @@ function isTargetBusinessDayUtc(date) {
 
 let latestExchangeRateDateMemo;
 function getExpectedLatestExchangeRateDate(now = Date.now()) {
-  // A single response can check freshness several times in the same millisecond.
-  // Re-evaluate the Berlin clock as soon as the timestamp changes.
+  // Modern Europe/Berlin offsets and publication cutoffs are minute-aligned.
+  // Reuse only the exact UTC minute (including across clock changes); keep the
+  // original exact-timestamp path for historical or unusual inputs.
+  const utcMinute = typeof now === 'number' && Number.isFinite(now) && now >= 0 &&
+    now <= 8640000000000000 ? Math.floor(now / 60000) : null;
   const memo = latestExchangeRateDateMemo;
-  if (memo && Number.isFinite(now) && memo.at === now) return memo.result;
+  if (memo && Number.isFinite(now) && (memo.at === now ||
+      (utcMinute !== null && memo.utcMinute === utcMinute))) return memo.result;
   const parts = getZonedDateTimeParts(now);
   const minutesSinceMidnight = (parts.hour * 60) + parts.minute;
   const beforeCutoff = minutesSinceMidnight < EXCHANGE_RATE_PUBLICATION_CUTOFF_MINUTES;
   if (memo && memo.year === parts.year && memo.month === parts.month &&
       memo.day === parts.day && memo.beforeCutoff === beforeCutoff) {
     memo.at = now;
+    memo.utcMinute = utcMinute;
     return memo.result;
   }
   const candidate = new Date(Date.UTC(parts.year, parts.month - 1, parts.day));
@@ -375,7 +380,7 @@ function getExpectedLatestExchangeRateDate(now = Date.now()) {
     candidate.setUTCDate(candidate.getUTCDate() - 1);
   }
   const result = formatUtcDate(candidate);
-  latestExchangeRateDateMemo = { at: now, year: parts.year, month: parts.month, day: parts.day, beforeCutoff, result };
+  latestExchangeRateDateMemo = { at: now, utcMinute, year: parts.year, month: parts.month, day: parts.day, beforeCutoff, result };
   return result;
 }
 
@@ -1964,7 +1969,7 @@ class TabManager {
   }
 
   // Indexing is synchronous. Only duplicate work has a promise to await.
-  handleTabUpdate(tab, { currentBecameDuplicate = false, parsedLiveUrl = null } = {}) {
+  handleTabUpdate(tab, { currentBecameDuplicate = false, parsedLiveUrl } = {}) {
     if (!this._isValidTabForProcessing(tab)) return;
 
     const newUrlString = this._getTabUrlString(tab);
@@ -1978,7 +1983,9 @@ class TabManager {
       return;
     }
 
-    const newParsedUrl = parsedLiveUrl || (oldCachedInfo?.url.href === newUrlString
+    // undefined means no prior parse. null means the current live URL was
+    // already parsed and rejected; do not run the same parser again.
+    const newParsedUrl = parsedLiveUrl !== undefined ? parsedLiveUrl : (oldCachedInfo?.url.href === newUrlString
       ? oldCachedInfo.url : this._tryParseUrl(newUrlString));
     if (!newParsedUrl) {
         this.pendingDuplicateNavigation.delete(tab.id);
@@ -2332,12 +2339,12 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (!changeInfo.url && changeInfo.status !== 'complete' &&
       (changeInfo.status !== 'loading' || !lifecycleReads.size ||
        !lifecycleReads.has(tabId) || tab?.id !== tabId || !tabManager._hasPendingTabNavigation(tab))) return;
-  // A settled internal page cannot contribute a web URL. Defer the
+  // A settled non-HTTP(S) page cannot contribute a web URL. Defer the
   // cold index scan to the first relevant event. Never skip a transition
   // that must clear an old URL or supersede a pending read.
   if ((tab?.url === NEW_TAB_URL || tab?.url === 'about:blank' ||
-       (tabCacheInitialized && tab?.status === 'complete' && typeof tab.url === 'string' &&
-        (tab.url.startsWith('chrome://') || tab.url.startsWith('chrome-extension://')))) &&
+       (tab?.status === 'complete' && typeof tab.url === 'string' &&
+        !tab.url.startsWith('http:') && !tab.url.startsWith('https:'))) &&
       tab.id === tabId && (!changeInfo.url || changeInfo.url === tab.url) &&
       (changeInfo.status !== 'complete' || tab.status === 'complete') &&
       !tabManager._hasPendingTabNavigation(tab) && !tabManager.urlCache.has(tabId) &&

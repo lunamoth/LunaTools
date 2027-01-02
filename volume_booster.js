@@ -969,24 +969,27 @@
         // Counters, subtitles and live chat often replace a single text
         // node. It cannot contain a media element or a shadow host. Never
         // walk a large removal list just to decide if it needs cleanup.
-        #mayRemoveSubtree(removed, largeBatch) {
+        #mayRemoveSubtree(removed, veryLargeBatch) {
+            // Text-only updates are common in live chat and subtitles. Avoid
+            // walking the routed-media set for ordinary batches of singleton
+            // Text removals; retain the conservative early exit for huge batches.
             return removed.length > 0 &&
-                (largeBatch || removed.length > 1 || removed[0].nodeType !== Node.TEXT_NODE);
+                (veryLargeBatch || removed.length > 1 || removed[0].nodeType !== Node.TEXT_NODE);
         }
 
         #setupDOMObserver() {
             if (this.#domObserver) return;
 
             this.#domObserver = new MutationObserver((mutationsList) => {
-                // Keep the early exit on long batches rather than checking
-                // every text mutation just to avoid one cleanup pass.
-                const largeBatch = mutationsList.length > 16;
+                // Bound the extra classification work on exceptional mutation
+                // bursts. The original conservative cleanup remains available.
+                const veryLargeBatch = mutationsList.length > 128;
                 // With the booster fully off and no detached route to restore,
                 // additions and src changes require no node or selector checks.
                 // Removals still inspect the final connectivity of routed media.
                 if (!this.#requestedActivation && !this.#isActivated && !this.#audioProcessor.hasDetachedMedia()) {
                     for (const mutation of mutationsList) {
-                        if (mutation.type !== 'childList' || !this.#mayRemoveSubtree(mutation.removedNodes, largeBatch)) continue;
+                        if (mutation.type !== 'childList' || !this.#mayRemoveSubtree(mutation.removedNodes, veryLargeBatch)) continue;
                         this.#audioProcessor.cleanupRemovedNodes();
                         this.#stopUnusedDOMObserver();
                         this.#pruneDetachedMutationRoots();
@@ -1020,7 +1023,7 @@
                         }
                         if (!mayRemoveSubtree && mutation.removedNodes.length) {
                             hasRemovedNodes = true;
-                            mayRemoveSubtree = this.#mayRemoveSubtree(mutation.removedNodes, largeBatch);
+                            mayRemoveSubtree = this.#mayRemoveSubtree(mutation.removedNodes, veryLargeBatch);
                         }
                     }
                     if (hasAddedNodes && mayRemoveSubtree &&

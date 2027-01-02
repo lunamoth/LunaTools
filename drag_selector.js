@@ -456,7 +456,8 @@
                         if (shadowRoot) queue.push(shadowRoot);
                         // A CSS type selector for a can only match a one-character local name.
                         // Preserve native matching for HTML/SVG/XML and unusual casing.
-                        if (element.localName.length === 1 && element.matches('a[href]')) {
+                        const isAnchor = element.localName.length === 1 && element.matches('a[href]');
+                        if (isAnchor) {
                             if (!this.#isLinkScanTaskUsable(task)) return task.links;
                             if (++candidateLinks > DragSelector.CONFIG.LIMITS.MAX_SCAN_LINKS) {
                                 task.previewTruncated = true;
@@ -470,7 +471,12 @@
                         }
                         element = walker.nextNode();
                         sliceElements += 1;
-                        if (sliceElements >= MAX_SCAN_SLICE_ELEMENTS || performance.now() - sliceStartedAt >= MAX_SCAN_SLICE_MS) {
+                        // Link checks can trigger layout; check the time after
+                        // each one. For cheap non-links, sample every eight nodes
+                        // while retaining the same hard element-count limit.
+                        if (sliceElements >= MAX_SCAN_SLICE_ELEMENTS ||
+                            ((isAnchor || (sliceElements & 7) === 0) &&
+                                performance.now() - sliceStartedAt >= MAX_SCAN_SLICE_MS)) {
                             if (!(await this.#yieldLinkScanTask(task))) return task.links;
                             sliceElements = 0;
                             sliceStartedAt = performance.now();
@@ -505,7 +511,8 @@
                         if (shadowRoot) queue.push(shadowRoot);
                         // A CSS type selector for a can only match a one-character local name.
                         // Preserve native matching for HTML/SVG/XML and unusual casing.
-                        if (element.localName.length === 1 && element.matches('a[href]')) {
+                        const isAnchor = element.localName.length === 1 && element.matches('a[href]');
+                        if (isAnchor) {
                             if (!this.#isLinkScanTaskUsable(task)) return null;
                             const url = this.#getLinkUrl(element, selectionRect, selected);
                             if (url) {
@@ -522,7 +529,12 @@
                         }
                         element = walker.nextNode();
                         sliceElements += 1;
-                        if (sliceElements >= MAX_SCAN_SLICE_ELEMENTS || performance.now() - sliceStartedAt >= MAX_SCAN_SLICE_MS) {
+                        // Link checks can trigger layout; check the time after
+                        // each one. For cheap non-links, sample every eight nodes
+                        // while retaining the same hard element-count limit.
+                        if (sliceElements >= MAX_SCAN_SLICE_ELEMENTS ||
+                            ((isAnchor || (sliceElements & 7) === 0) &&
+                                performance.now() - sliceStartedAt >= MAX_SCAN_SLICE_MS)) {
                             if (!(await this.#yieldLinkScanTask(task))) return null;
                             sliceElements = 0;
                             sliceStartedAt = performance.now();
@@ -723,49 +735,18 @@
             }
 
             #normalizeActionUrls(links) {
+                // Only #rescanSelectedLinksIncrementally constructs this
+                // private Set: each href has already passed URL, credential,
+                // protocol, length, visibility and duplicate checks. The
+                // browser's canonical href is immutable. Do not parse it twice.
+                // Preserve first-occurrence ordering and the exact action cap.
                 const urls = [];
-                const seenUrls = new Set();
-                const stats = { invalid: 0, duplicate: 0, overLimit: 0 };
-                const { MAX_URLS_PER_ACTION, MAX_URL_LENGTH } = DragSelector.CONFIG.LIMITS;
-
+                const { MAX_URLS_PER_ACTION } = DragSelector.CONFIG.LIMITS;
                 for (const selectedUrl of links) {
-                    let parsed;
-                    try { parsed = new URL(selectedUrl); } catch (_) { parsed = null; }
-                    if (!parsed) {
-                        stats.invalid += 1;
-                        continue;
-                    }
-
-                    try {
-                        if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password || !parsed.hostname) {
-                            stats.invalid += 1;
-                            continue;
-                        }
-
-                        const normalizedUrl = parsed.href;
-                        if (normalizedUrl.length > MAX_URL_LENGTH) {
-                            stats.invalid += 1;
-                            continue;
-                        }
-
-                        if (seenUrls.has(normalizedUrl)) {
-                            stats.duplicate += 1;
-                            continue;
-                        }
-
-                        if (urls.length >= MAX_URLS_PER_ACTION) {
-                            stats.overLimit += 1;
-                            continue;
-                        }
-
-                        seenUrls.add(normalizedUrl);
-                        urls.push(normalizedUrl);
-                    } catch (_) {
-                        stats.invalid += 1;
-                    }
+                    if (urls.length >= MAX_URLS_PER_ACTION) break;
+                    urls.push(selectedUrl);
                 }
-
-                return { urls, ...stats };
+                return { urls, invalid: 0, duplicate: 0, overLimit: links.size - urls.length };
             }
 
             async #copyTextToClipboard(text) {
